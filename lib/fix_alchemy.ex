@@ -1,0 +1,247 @@
+defmodule FixAlchemy do
+  @moduledoc """
+  FIX protocol engine for Elixir.
+
+  Provides a complete FIX protocol client implementation with ETS-based parsing
+  for high performance. Designed to be a pluggable backend for trading platforms.
+
+  ## Quick Start
+
+      {:ok, client} = FixAlchemy.connect(
+        host: "fixdemo.fxcorporate.com",
+        port: 9043,
+        username: "demo_user",
+        sender_comp_id: "CLIENT1",
+        target_sub_id: "DEMO"
+      )
+
+      FixAlchemy.subscribe_market_data(client, ["EUR/USD", "GBP/USD"])
+      FixAlchemy.order(client, "EUR/USD", 1000, :buy)
+
+  ## Architecture
+
+  FIXAlchemy is composed of two main components:
+
+  - `FixAlchemy.Parser` - ETS-based FIX message parser
+  - `FixAlchemy.Client` - GenServer managing FIX session lifecycle
+
+  The parser must be initialized before use (handled automatically by the client).
+  """
+
+  alias FixAlchemy.Client
+
+  @doc """
+  Establish a FIX connection to a server.
+
+  Returns `{:ok, pid}` on success or `{:error, reason}` on failure.
+
+  ## Options
+
+    * `:host` - Server hostname (required)
+    * `:port` - Server port (required)
+    * `:username` - FIX username (required)
+    * `:sender_comp_id` - Sender component ID (required)
+    * `:password` - FIX password (optional)
+    * `:target_sub_id` - Target sub ID (optional)
+    * `:target_comp_id` - Target component ID (default: "FXCM")
+    * `:fix_version` - FIX version string (default: "FIX.4.4")
+    * `:heartbeat_interval` - Heartbeat interval in seconds (default: 30)
+    * `:reset_seq_number` - Reset sequence on login (default: "Y")
+    * `:user_on_login` - Send username/password in logon message (default: false)
+
+  ## Examples
+
+      {:ok, client} = FixAlchemy.connect(
+        host: "fixdemo.fxcorporate.com",
+        port: 9043,
+        username: "demo_user",
+        sender_comp_id: "CLIENT1",
+        target_sub_id: "DEMO"
+      )
+  """
+  @spec connect(keyword()) :: GenServer.on_start()
+  defdelegate connect(opts), to: Client, as: :start_link
+
+  @doc """
+  Disconnect from a FIX server.
+  """
+  @spec disconnect(GenServer.server()) :: :ok
+  defdelegate disconnect(conn), to: Client, as: :stop
+
+  @doc """
+  Subscribe to market data for one or more instruments.
+
+  ## Examples
+
+      FixAlchemy.subscribe_market_data(client, "EUR/USD")
+      FixAlchemy.subscribe_market_data(client, ["EUR/USD", "GBP/USD"])
+  """
+  @spec subscribe_market_data(GenServer.server(), binary() | [binary()]) :: :ok
+  defdelegate subscribe_market_data(conn, instruments), to: Client
+
+  @doc """
+  Unsubscribe from market data for one or more instruments.
+  """
+  @spec unsubscribe_market_data(GenServer.server(), binary() | [binary()]) :: :ok
+  defdelegate unsubscribe_market_data(conn, instruments), to: Client
+
+  @doc """
+  Send a market order.
+
+  ## Options
+    * `:order_id` - Custom order ID (default: auto-generated)
+    * `:account` - Account ID (default: from connection)
+    * `:position_effect` - "O" (open), "C" (close) (optional)
+    * `:order_type` - "1" (market), "2" (limit) (default: "1")
+    * `:time_in_force` - "1" (GTC), "3" (IOC), etc. (default: "1")
+
+  ## Examples
+
+      FixAlchemy.order(conn, "EUR/USD", 1000, :buy)
+      FixAlchemy.order(conn, "GBP/USD", 5000, :sell, position_effect: "C")
+      FixAlchemy.order(conn, "USD/JPY", 2000, :buy, order_id: "custom_123")
+  """
+  @spec order(GenServer.server(), binary(), integer(), atom() | binary(), keyword()) :: :ok
+  defdelegate order(conn, symbol, size, side, opts \\ []), to: Client
+
+  @doc """
+  Close all positions for a symbol.
+
+  For hedging accounts, closes each position separately by ID.
+
+  ## Options
+    * `:side` - Filter by side (:buy or :sell). If not provided, closes all positions.
+
+  ## Examples
+
+      FixAlchemy.close_all_for_symbol(conn, "EUR/USD")
+      FixAlchemy.close_all_for_symbol(conn, "USD/JPY", side: :buy)
+  """
+  @spec close_all_for_symbol(GenServer.server(), binary(), keyword()) :: :ok
+  defdelegate close_all_for_symbol(conn, symbol, opts \\ []), to: Client
+
+  @doc """
+  Close all positions for a symbol by specifying size and side.
+
+  For hedging accounts with multiple positions, closes each position separately.
+
+  ## Examples
+
+      FixAlchemy.close_position(conn, "EUR/USD", 1000)
+  """
+  @spec close_position(GenServer.server(), binary(), integer(), keyword()) :: :ok
+  defdelegate close_position(conn, symbol, size, opts \\ []), to: Client
+
+  @doc """
+  Close a specific position by ID.
+
+  For hedging accounts where multiple positions exist per symbol.
+
+  ## Examples
+
+      FixAlchemy.close_position_by_id(conn, "74615492", 1000)
+  """
+  @spec close_position_by_id(GenServer.server(), binary(), integer(), keyword()) :: :ok
+  defdelegate close_position_by_id(conn, position_id, size, opts \\ []), to: Client
+
+  @doc """
+  Get the account ID for a connection.
+  """
+  @spec get_account(GenServer.server()) :: binary()
+  defdelegate get_account(conn), to: Client
+
+  @doc """
+  Get the current collateral report data.
+
+  Contains margin, balance, and position information.
+  """
+  @spec get_collateral(GenServer.server()) :: map() | nil
+  defdelegate get_collateral(conn), to: Client
+
+  @doc """
+  Request a new collateral report from the server.
+
+  The report will be received asynchronously and stored in the client state.
+  Use `get_collateral/1` to retrieve it.
+  """
+  @spec request_collateral(GenServer.server()) :: :ok
+  defdelegate request_collateral(conn), to: Client
+
+  @doc """
+  Request the list of available instruments from the server.
+  """
+  @spec request_instruments(GenServer.server()) :: :ok
+  defdelegate request_instruments(conn), to: Client
+
+  @doc """
+  List all instruments currently known to the client.
+  """
+  @spec list_instruments(GenServer.server()) :: [binary()]
+  defdelegate list_instruments(conn), to: Client
+
+  @doc """
+  Get current market data for a specific instrument.
+  """
+  @spec get_instrument(GenServer.server(), binary()) :: map() | nil
+  defdelegate get_instrument(conn, instrument), to: Client
+
+  @doc """
+  Request current positions from the server.
+
+  Positions will be received asynchronously and stored in the client state.
+  Use `get_positions/1` to retrieve them.
+  """
+  @spec request_positions(GenServer.server()) :: :ok
+  defdelegate request_positions(conn), to: Client
+
+  @doc """
+  Get all cached positions.
+
+  Returns a map of position_id => position data.
+  For hedging accounts, multiple positions can exist for the same symbol.
+  """
+  @spec get_positions(GenServer.server()) :: map()
+  defdelegate get_positions(conn), to: Client
+
+  @doc """
+  Get positions for a specific symbol.
+
+  Returns a list of positions for the given symbol.
+  Useful for hedging accounts where multiple positions can exist per symbol.
+  """
+  @spec get_positions_by_symbol(GenServer.server(), binary()) :: [map()]
+  defdelegate get_positions_by_symbol(conn, symbol), to: Client
+
+  @doc """
+  Get a specific position by ID.
+  """
+  @spec get_position(GenServer.server(), binary()) :: map() | nil
+  defdelegate get_position(conn, position_id), to: Client
+
+  @doc """
+  Request open orders from the server.
+
+  Orders will be received asynchronously and stored in the client state.
+  Use `get_orders/1` to retrieve them.
+  """
+  @spec request_orders(GenServer.server()) :: :ok
+  defdelegate request_orders(conn), to: Client
+
+  @doc """
+  Get cached open orders.
+
+  Returns a map of order_id => order data.
+  """
+  @spec get_orders(GenServer.server()) :: map()
+  defdelegate get_orders(conn), to: Client
+
+  @doc """
+  Send a custom FIX message.
+
+  ## Examples
+
+      FixAlchemy.send_message(conn, {"g", [{263, "1"}, {335, "2"}]})
+  """
+  @spec send_message(GenServer.server(), {binary(), list()}) :: :ok
+  defdelegate send_message(conn, message), to: Client, as: :send_custom_message
+end

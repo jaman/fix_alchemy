@@ -1,0 +1,834 @@
+defmodule FixAlchemy.Client do
+  @moduledoc """
+  GenServer-based FIX protocol client for establishing and managing FIX sessions.
+
+  Handles connection lifecycle, login, heartbeat management, and message routing.
+
+  ## Examples
+
+      {:ok, client} = FixAlchemy.Client.start_link(
+        host: "fixdemo.fxcorporate.com",
+        port: 9043,
+        username: "demo_user",
+        sender_comp_id: "CLIENT1",
+        target_sub_id: "DEMO"
+      )
+
+      FixAlchemy.Client.subscribe_market_data(client, ["EUR/USD", "GBP/USD"])
+  """
+
+  use GenServer
+  require Logger
+
+  alias FixAlchemy.Parser
+
+  @enforce_keys [:host, :port, :username, :sender_comp_id]
+  defstruct [
+    :host,
+    :port,
+    :username,
+    :password,
+    :sender_comp_id,
+    :target_sub_id,
+    :socket,
+    :seq,
+    :account,
+    :collateral,
+    :buffer,
+    :last_received,
+    :instruments,
+    :spec_hash,
+    :positions,
+    :orders,
+    fix_version: "FIX.4.4",
+    heartbeat_interval: 30,
+    reset_seq_number: "Y",
+    target_comp_id: "FXCM",
+    process_name: "",
+    user_on_login: false,
+    logged_in: false,
+    market_data_updates: 0
+  ]
+
+  @type t :: %__MODULE__{}
+
+  @doc """
+  Start a FIX client connection.
+
+  ## Options
+
+    * `:host` - Server hostname (required)
+    * `:port` - Server port (required)
+    * `:username` - FIX username (required)
+    * `:sender_comp_id` - Sender component ID (required)
+    * `:password` - FIX password (optional)
+    * `:target_sub_id` - Target sub ID (optional)
+    * `:target_comp_id` - Target component ID (default: "FXCM")
+    * `:fix_version` - FIX version string (default: "FIX.4.4")
+    * `:heartbeat_interval` - Heartbeat interval in seconds (default: 30)
+    * `:reset_seq_number` - Reset sequence on login (default: "Y")
+    * `:user_on_login` - Send username/password in logon message (default: false)
+    * `:process_name` - Process name for registration (default: sender_comp_id)
+  """
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts) do
+    name = Keyword.get(opts, :process_name, Keyword.get(opts, :sender_comp_id))
+
+    case GenServer.whereis(:"#{name}") do
+      nil ->
+        opts = Keyword.put(opts, :process_name, :"#{name}")
+        GenServer.start_link(__MODULE__, opts, name: :"#{name}")
+
+      pid ->
+        {:ok, pid}
+    end
+  end
+
+  @doc """
+  Stop a FIX client connection gracefully.
+  """
+  @spec stop(GenServer.server()) :: :ok
+  def stop(conn) do
+    GenServer.stop(conn)
+  end
+
+  @impl true
+  def init(opts) do
+    spec_hash = Parser.init(opts)
+
+    host = Keyword.get(opts, :host) |> to_charlist()
+    port = Keyword.get(opts, :port)
+
+    {:ok, seq_agent} = Agent.start_link(fn -> 1 end)
+    seq_fn = fn -> Agent.get_and_update(seq_agent, fn i -> {i, i + 1} end) end
+
+    case :gen_tcp.connect(host, port, [:binary, active: :once]) do
+      {:ok, socket} ->
+        state =
+          Map.merge(struct!(__MODULE__, opts), %{
+            buffer: <<>>,
+            socket: socket,
+            seq: seq_fn,
+            spec_hash: spec_hash,
+            account: "",
+            last_received: System.system_time(:second),
+            logged_in: false,
+            instruments: %{},
+            positions: %{},
+            orders: %{},
+            market_data_updates: 0
+          })
+
+        Logger.info("TCP connected to #{opts[:host]}:#{opts[:port]}",
+          source: state.process_name
+        )
+
+        send(self(), :login)
+        {:ok, state}
+
+      {:error, reason} ->
+        Logger.error("Failed to connect: #{inspect(reason)}")
+        {:stop, {:connection_failed, reason}}
+    end
+  end
+
+  @impl true
+  def terminate(_reason, state) do
+    Parser.cleanup(state.spec_hash)
+    :ok
+  end
+
+  @impl true
+  def handle_info(:login, %{user_on_login: false} = state) do
+    Logger.info("Logging in", source: state.process_name)
+
+    send_message(state, "A", [
+      {98, 0},
+      {108, state.heartbeat_interval},
+      {141, state.reset_seq_number}
+    ])
+
+    {:noreply, state}
+  end
+
+  def handle_info(:login, %{user_on_login: true} = state) do
+    Logger.info("Logging in with credentials", source: state.process_name)
+
+    send_message(state, "A", [
+      {98, 0},
+      {108, state.heartbeat_interval},
+      {141, state.reset_seq_number},
+      {553, state.username},
+      {554, state.password}
+    ])
+
+    {:noreply, state}
+  end
+
+  def handle_info({:subscribe_market_data, instruments}, state) do
+    if state.logged_in do
+      no_symbols = length(instruments)
+      symbols = Enum.map(instruments, &{55, &1})
+
+      send_message(state, "V", [
+        {262, "md_#{no_symbols}"},
+        {263, "1"},
+        {264, "1"},
+        {265, "1"},
+        {267, "2"},
+        {269, "0"},
+        {269, "1"},
+        {146, "#{no_symbols}"}
+      ] ++ symbols)
+    else
+      Logger.warning("Cannot subscribe to market data - not logged in yet", source: state.process_name)
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:unsubscribe_market_data, instruments}, state) do
+    Enum.each(instruments, fn instrument ->
+      send_message(state, "V", [
+        {262, "md_#{instrument}"},
+        {263, "2"},
+        {264, "1"},
+        {265, "1"},
+        {267, "2"},
+        {269, "0"},
+        {269, "1"},
+        {146, "1"},
+        {55, instrument}
+      ])
+    end)
+
+    {:noreply, state}
+  end
+
+  def handle_info({:tcp, socket, msg}, state) do
+    {buff, messages} = Parser.parse(state.buffer <> msg)
+
+    state =
+      messages
+      |> Enum.reduce(state, fn msg, state ->
+        parsed = Parser.process_message(msg, state.spec_hash)
+        msg_type = Map.get(parsed, :msg_type, "?")
+
+        msg_readable = String.replace(msg, <<1>>, "|")
+        Logger.debug("Received #{msg_type}: #{msg_readable}", source: state.process_name)
+
+        handle_message(parsed, state)
+      end)
+
+    state = %{state | buffer: buff}
+    :inet.setopts(socket, active: :once)
+    {:noreply, state}
+  end
+
+  def handle_info({:tcp_closed, _socket}, state) do
+    Logger.error("Connection closed", source: state.process_name)
+    {:noreply, state}
+  end
+
+  def handle_info({:tcp_error, _socket, reason}, state) do
+    Logger.error("TCP error: #{inspect(reason)}", source: state.process_name)
+    {:noreply, state}
+  end
+
+  def handle_info(:heartbeat, state) do
+    current_time = System.system_time(:second)
+
+    if current_time - state.last_received > state.heartbeat_interval do
+      send_heartbeat(state)
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info(:logout, state) do
+    send_message(state, "5", [])
+    :gen_tcp.close(state.socket)
+    {:stop, :normal, state}
+  end
+
+  def handle_info(_info, state) do
+    {:noreply, state}
+  end
+
+  defp handle_message(%{msg_type: "A"}, state) do
+    Logger.info("Logon accepted, sending UserRequest", source: state.process_name)
+    send_message(state, "BE", [
+      {553, state.username},
+      {554, state.password},
+      {923, "1"},
+      {924, "1"}
+    ])
+
+    %{state | last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: "BF"}, state) do
+    Logger.info("User request acknowledged, requesting collateral report", source: state.process_name)
+    send_message(state, "BB", [{263, "1"}, {909, "3"}])
+    %{state | last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: "BG"} = msg, state) do
+    Logger.info("Collateral report received - fully logged in", source: state.process_name)
+    collateral = Map.delete(msg, :raw)
+
+    Logger.info("Requesting positions and orders", source: state.process_name)
+
+    pos_req_id = "pos_#{System.system_time(:millisecond)}"
+    today = DateTime.utc_now() |> DateTime.to_date() |> Date.to_iso8601(:basic)
+
+    send_message(state, "AN", [
+      {710, pos_req_id},
+      {724, "0"},
+      {263, "1"},
+      {1, state.account},
+      {60, timestamp()},
+      {581, "1"},
+      {715, today}
+    ])
+
+    ord_req_id = "orders_#{System.system_time(:millisecond)}"
+    send_message(state, "AF", [
+      {584, ord_req_id},
+      {585, "7"}
+    ])
+
+    %{state | logged_in: true, collateral: collateral, last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: "BA", account: account}, state) do
+    %{state | last_received: System.system_time(:second), account: account}
+  end
+
+  defp handle_message(%{msg_type: "y"} = msg, state) do
+    instruments =
+      extract_instruments_from_msg(msg)
+      |> Enum.into(%{}, fn {k, _v} -> {k, %{}} end)
+
+    %{state | instruments: instruments, last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: "h"} = msg, state) do
+    Logger.debug("Trading session status: #{inspect(msg)}", source: state.process_name)
+    %{state | last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: "W"}, state) do
+    %{state | last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: hb}, state) when hb in ["0", "1"] do
+    send_heartbeat(state)
+    %{state | last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: "3"} = msg, state) do
+    ref_msg_type = Map.get(msg, :ref_msg_type)
+    ref_seq_num = Map.get(msg, :ref_seq_num)
+    text = Map.get(msg, :text)
+    session_reject_reason = Map.get(msg, :session_reject_reason)
+
+    Logger.error("Message rejected by server: type=#{ref_msg_type}, seq=#{ref_seq_num}, reason=#{text} (code: #{session_reject_reason})",
+      source: state.process_name)
+
+    %{state | last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: "X", raw: raw} = message, state) do
+    fields =
+      raw
+      |> String.split(<<1>>)
+      |> Enum.map(&String.split(&1, "=", parts: 2))
+      |> Enum.filter(&match?([_, _], &1))
+      |> Enum.map(fn [tag, value] -> {tag, value} end)
+
+    data = %{
+      sym: Map.get(message, :symbol, ""),
+      date: Map.get(message, :md_entry_date, ""),
+      time: Map.get(message, :md_entry_time, ""),
+      bid: "",
+      ask: ""
+    }
+
+    data =
+      fields
+      |> Enum.reduce({data, nil}, fn
+        {"269", "0"}, {acc, _} -> {acc, :bid}
+        {"269", "1"}, {acc, _} -> {acc, :ask}
+        {"270", price}, {acc, :bid} -> {%{acc | bid: price}, nil}
+        {"270", price}, {acc, :ask} -> {%{acc | ask: price}, nil}
+        _, state -> state
+      end)
+      |> elem(0)
+
+    instruments = Map.put(state.instruments, data.sym, data)
+    %{state | instruments: instruments, last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: "8"} = msg, state) do
+    order = Map.delete(msg, :raw)
+
+    order_id = Map.get(msg, :cl_ord_id) || Map.get(msg, :order_id)
+    ord_status = Map.get(msg, :ord_status)
+    exec_type = Map.get(msg, :exec_type)
+    symbol = Map.get(msg, :symbol)
+    leaves_qty = Map.get(msg, :leaves_qty, "0")
+
+    is_active_order = leaves_qty != "0" && ord_status not in ["2", "4", "7", "8", "C"]
+
+    orders = if order_id do
+      if is_active_order do
+        Map.put(state.orders, order_id, order)
+      else
+        Map.delete(state.orders, order_id)
+      end
+    else
+      state.orders
+    end
+
+    positions = if symbol && ord_status in ["1", "2", "7"] do
+      side = Map.get(msg, :side)
+      cum_qty = Map.get(msg, :cum_qty) || Map.get(msg, :last_qty) || "0"
+      avg_px = Map.get(msg, :avg_px) || Map.get(msg, :last_px)
+      fxcm_pos_id = Map.get(msg, :fxcm_pos_id)
+
+      Logger.debug("Processing ExecutionReport: symbol=#{symbol}, ord_status=#{ord_status}, exec_type=#{exec_type}, fxcm_pos_id=#{inspect(fxcm_pos_id)}, qty=#{cum_qty}")
+
+      if cum_qty != "0" && fxcm_pos_id do
+        pos_side = if side == "1", do: :buy, else: :sell
+
+        updated_pos = %{
+          symbol: symbol,
+          size: cum_qty,
+          side: pos_side,
+          avg_price: avg_px,
+          fxcm_pos_id: fxcm_pos_id,
+          order_id: order_id,
+          last_update: DateTime.utc_now(),
+          data: order
+        }
+
+        Logger.debug("Adding position: #{fxcm_pos_id} for #{symbol} (#{pos_side} #{cum_qty}). Total positions: #{map_size(state.positions) + 1}")
+
+        Map.put(state.positions, fxcm_pos_id, updated_pos)
+      else
+        Logger.debug("Skipping position tracking: cum_qty=#{cum_qty}, fxcm_pos_id=#{inspect(fxcm_pos_id)}")
+        state.positions
+      end
+    else
+      state.positions
+    end
+
+    %{state | orders: orders, positions: positions, last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(%{msg_type: "AP", raw: raw} = msg, state) do
+    position = Map.delete(msg, :raw)
+
+    fields =
+      raw
+      |> String.split(<<1>>)
+      |> Enum.map(&String.split(&1, "=", parts: 2))
+      |> Enum.filter(&match?([_, _], &1))
+      |> Enum.map(fn [tag, value] -> {tag, value} end)
+
+    symbol = Map.get(msg, :symbol)
+    pos_id = Enum.find_value(fields, fn {"9041", val} -> val; _ -> nil end) ||
+             Enum.find_value(fields, fn {"721", val} -> val; _ -> nil end)
+
+    long_qty = Enum.find_value(fields, fn {"704", val} -> val; _ -> nil end)
+    short_qty = Enum.find_value(fields, fn {"705", val} -> val; _ -> nil end)
+
+    Logger.debug("PositionReport: symbol=#{symbol}, pos_id=#{inspect(pos_id)}, long_qty=#{inspect(long_qty)}, short_qty=#{inspect(short_qty)}", source: state.process_name)
+
+    pos_data = %{
+      symbol: symbol,
+      size: long_qty || short_qty || "0",
+      side: if(long_qty, do: :buy, else: :sell),
+      avg_price: Map.get(msg, :settlement_price) || Map.get(msg, :settl_price),
+      unrealized_pl: Map.get(msg, :settl_curr_amt),
+      fxcm_pos_id: pos_id,
+      data: position
+    }
+
+    positions = if pos_id do
+      Logger.debug("Adding AP position: #{pos_id} for #{symbol} (#{pos_data.side} #{pos_data.size}). Total after: #{map_size(state.positions) + 1}", source: state.process_name)
+      Map.put(state.positions, pos_id, pos_data)
+    else
+      Logger.warning("PositionReport missing pos_id, not storing", source: state.process_name)
+      state.positions
+    end
+
+    %{state | positions: positions, last_received: System.system_time(:second)}
+  end
+
+  defp handle_message(msg, state) do
+    Logger.warning("Unhandled message: #{inspect(msg)}", source: state.process_name)
+    state
+  end
+
+  defp extract_instruments_from_msg(msg) do
+    case Map.get(msg, :symbol) do
+      nil -> %{}
+      symbol -> %{symbol => []}
+    end
+  end
+
+  defp send_message(state, msg_type, fields) do
+    msg =
+      ([
+         {35, msg_type},
+         {34, state.seq.()},
+         {49, state.sender_comp_id},
+         {52, timestamp()},
+         {56, state.target_comp_id},
+         {57, state.target_sub_id}
+       ] ++ fields)
+      |> Enum.map(fn {tag, value} -> "#{tag}=#{value}" end)
+      |> Enum.join(<<1>>)
+
+    msg = <<1>> <> msg
+    length = String.length(msg)
+    msg = "8=#{state.fix_version}" <> <<1>> <> "9=#{length}" <> msg <> <<1>>
+
+    checksum = Parser.calculate_checksum(msg)
+    full_msg = msg <> "10=#{checksum}" <> <<1>>
+
+    msg_readable = String.replace(full_msg, <<1>>, "|")
+    Logger.debug("Sending #{msg_type}: #{msg_readable}", source: state.process_name)
+    :gen_tcp.send(state.socket, full_msg)
+  end
+
+  defp send_heartbeat(state) do
+    send_message(state, "0", [])
+    state
+  end
+
+  defp timestamp do
+    <<ret::binary-size(21), _::binary>> =
+      DateTime.utc_now()
+      |> Calendar.strftime("%Y%m%d-%H:%M:%S.%f")
+
+    ret
+  end
+
+  @impl true
+  def handle_cast({:send_message, type, fields}, state) do
+    send_message(state, type, fields)
+    {:noreply, state}
+  end
+
+  def handle_cast(:request_positions, state) do
+    req_id = "pos_#{System.system_time(:millisecond)}"
+    today = DateTime.utc_now() |> DateTime.to_date() |> Date.to_iso8601(:basic)
+
+    send_message(state, "AN", [
+      {710, req_id},
+      {724, "0"},
+      {263, "1"},
+      {1, state.account},
+      {60, timestamp()},
+      {581, "1"},
+      {715, today}
+    ])
+    {:noreply, state}
+  end
+
+  def handle_cast(:request_orders, state) do
+    req_id = "orders_#{System.system_time(:millisecond)}"
+    send_message(state, "AF", [
+      {584, req_id},
+      {585, "7"}
+    ])
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_call(:get_account, _from, state) do
+    {:reply, state.account, state}
+  end
+
+  def handle_call({:get_instrument, instrument}, _from, state) do
+    {:reply, state.instruments[instrument], state}
+  end
+
+  def handle_call(:list_instruments, _from, state) do
+    {:reply, Map.keys(state.instruments), state}
+  end
+
+  def handle_call(:get_collateral, _from, state) do
+    {:reply, state.collateral, state}
+  end
+
+  def handle_call(:request_collateral, _from, state) do
+    send_message(state, "BB", [{263, "1"}, {909, "3"}])
+    {:reply, :ok, state}
+  end
+
+  def handle_call(:get_positions, _from, state) do
+    {:reply, state.positions, state}
+  end
+
+  def handle_call({:get_positions_by_symbol, symbol}, _from, state) do
+    positions =
+      state.positions
+      |> Enum.filter(fn {_id, pos} -> pos.symbol == symbol end)
+      |> Enum.map(fn {_id, pos} -> pos end)
+
+    {:reply, positions, state}
+  end
+
+  def handle_call({:get_position, position_id}, _from, state) do
+    {:reply, Map.get(state.positions, position_id), state}
+  end
+
+  def handle_call(:get_orders, _from, state) do
+    {:reply, state.orders, state}
+  end
+
+  @doc """
+  Subscribe to market data for one or more instruments.
+  """
+  @spec subscribe_market_data(GenServer.server(), binary() | [binary()]) :: :ok
+  def subscribe_market_data(pid, instrument) when is_binary(instrument) do
+    subscribe_market_data(pid, [instrument])
+  end
+
+  def subscribe_market_data(pid, instruments) when is_list(instruments) do
+    send(pid, {:subscribe_market_data, instruments})
+    :ok
+  end
+
+  @doc """
+  Unsubscribe from market data for one or more instruments.
+  """
+  @spec unsubscribe_market_data(GenServer.server(), binary() | [binary()]) :: :ok
+  def unsubscribe_market_data(pid, instrument) when is_binary(instrument) do
+    unsubscribe_market_data(pid, [instrument])
+  end
+
+  def unsubscribe_market_data(pid, instruments) when is_list(instruments) do
+    send(pid, {:unsubscribe_market_data, instruments})
+    :ok
+  end
+
+  @doc """
+  Send a custom FIX message.
+  """
+  @spec send_custom_message(GenServer.server(), {binary(), list()}) :: :ok
+  def send_custom_message(conn, {type, fields}) do
+    GenServer.cast(conn, {:send_message, type, fields})
+  end
+
+  @doc """
+  Get the account ID for this connection.
+  """
+  @spec get_account(GenServer.server()) :: binary()
+  def get_account(conn) do
+    GenServer.call(conn, :get_account)
+  end
+
+  @doc """
+  Get the current collateral report data.
+  """
+  @spec get_collateral(GenServer.server()) :: map() | nil
+  def get_collateral(conn) do
+    GenServer.call(conn, :get_collateral)
+  end
+
+  @doc """
+  Request a new collateral report from the server.
+  """
+  @spec request_collateral(GenServer.server()) :: :ok
+  def request_collateral(conn) do
+    GenServer.call(conn, :request_collateral)
+  end
+
+  @doc """
+  Request the list of available instruments from the server.
+  """
+  @spec request_instruments(GenServer.server()) :: :ok
+  def request_instruments(conn) do
+    send_custom_message(conn, {"x", [{320, 2}, {559, "4"}]})
+  end
+
+  @doc """
+  List all instruments currently known to the client.
+  """
+  @spec list_instruments(GenServer.server()) :: [binary()]
+  def list_instruments(conn) do
+    GenServer.call(conn, :list_instruments)
+  end
+
+  @doc """
+  Get market data for a specific instrument.
+  """
+  @spec get_instrument(GenServer.server(), binary()) :: map() | nil
+  def get_instrument(conn, instrument) do
+    GenServer.call(conn, {:get_instrument, instrument})
+  end
+
+  @doc """
+  Send a market order.
+
+  ## Options
+    * `:order_id` - Custom order ID (default: auto-generated)
+    * `:account` - Account ID (default: from connection)
+    * `:position_effect` - "O" (open), "C" (close) (optional)
+    * `:order_type` - "1" (market), "2" (limit) (default: "1")
+    * `:time_in_force` - "1" (GTC), "3" (IOC), etc. (default: "1")
+
+  ## Examples
+
+      FixAlchemy.Client.order(conn, "EUR/USD", 1000, :buy)
+      FixAlchemy.Client.order(conn, "GBP/USD", 5000, :sell, position_effect: "C")
+      FixAlchemy.Client.order(conn, "USD/JPY", 2000, :buy, order_id: "custom_123")
+  """
+  @spec order(GenServer.server(), binary(), integer(), atom() | binary(), keyword()) :: :ok
+  def order(conn, symbol, size, side, opts \\ []) do
+    order_id = opts[:order_id] || "#{symbol}_#{DateTime.utc_now() |> DateTime.to_unix()}"
+    account = opts[:account] || get_account(conn)
+    side = normalize_side(side)
+
+    fields = [
+      {1, account},
+      {38, "#{size}"},
+      {11, order_id},
+      {40, opts[:order_type] || "1"},
+      {54, side},
+      {55, symbol},
+      {59, opts[:time_in_force] || "1"},
+      {60, timestamp()}
+    ]
+
+    fields = if opts[:position_effect] do
+      fields ++ [{77, opts[:position_effect]}]
+    else
+      fields
+    end
+
+    message = {"D", fields}
+    send_custom_message(conn, message)
+  end
+
+  @doc """
+  Close a position by ID (for hedging accounts).
+
+  Automatically determines the close direction based on the position.
+
+  ## Examples
+
+      FixAlchemy.Client.close_position_by_id(conn, "74615492", 1000)
+  """
+  @spec close_position_by_id(GenServer.server(), binary(), integer(), keyword()) :: :ok
+  def close_position_by_id(conn, position_id, size, opts \\ []) do
+    position = get_position(conn, position_id)
+
+    close_side = case position do
+      %{side: :buy} -> :sell
+      %{side: :sell} -> :buy
+      %{side: :long} -> :sell
+      %{side: :short} -> :buy
+      _ ->
+        Logger.warning("Position #{position_id} not found, defaulting close to sell")
+        :sell
+    end
+
+    symbol = position[:symbol] || raise "Position #{position_id} has no symbol"
+    order(conn, symbol, size, close_side, Keyword.put(opts, :position_effect, "C"))
+  end
+
+  @doc """
+  Close all positions for a symbol by sending orders in opposite directions.
+
+  For hedging accounts with multiple positions, closes each position separately.
+
+  ## Examples
+
+      FixAlchemy.Client.close_position(conn, "EUR/USD", 1000)  # Closes 1000 of all positions
+  """
+  @spec close_position(GenServer.server(), binary(), integer(), keyword()) :: :ok
+  def close_position(conn, symbol, size, opts \\ []) do
+    positions = get_positions_by_symbol(conn, symbol)
+
+    case positions do
+      [] ->
+        Logger.warning("No positions found for #{symbol}, defaulting close to sell")
+        order(conn, symbol, size, :sell, Keyword.put(opts, :position_effect, "C"))
+
+      positions ->
+        Enum.each(positions, fn pos ->
+          close_side = case pos.side do
+            :buy -> :sell
+            :sell -> :buy
+            :long -> :sell
+            :short -> :buy
+          end
+
+          order(conn, symbol, size, close_side, Keyword.put(opts, :position_effect, "C"))
+        end)
+    end
+  end
+
+  @doc """
+  Request position report from the server.
+  """
+  @spec request_positions(GenServer.server()) :: :ok
+  def request_positions(conn) do
+    GenServer.cast(conn, :request_positions)
+  end
+
+  @doc """
+  Get all cached positions.
+
+  Returns a map of position_id => position data.
+  For hedging accounts (like FXCM), multiple positions can exist for the same symbol.
+  """
+  @spec get_positions(GenServer.server()) :: map()
+  def get_positions(conn) do
+    GenServer.call(conn, :get_positions)
+  end
+
+  @doc """
+  Get positions for a specific symbol.
+
+  Returns a list of positions for the given symbol (useful for hedging accounts).
+  """
+  @spec get_positions_by_symbol(GenServer.server(), binary()) :: [map()]
+  def get_positions_by_symbol(conn, symbol) do
+    GenServer.call(conn, {:get_positions_by_symbol, symbol})
+  end
+
+  @doc """
+  Get a specific position by ID.
+  """
+  @spec get_position(GenServer.server(), binary()) :: map() | nil
+  def get_position(conn, position_id) do
+    GenServer.call(conn, {:get_position, position_id})
+  end
+
+  @doc """
+  Request open orders from the server.
+  """
+  @spec request_orders(GenServer.server()) :: :ok
+  def request_orders(conn) do
+    GenServer.cast(conn, :request_orders)
+  end
+
+  @doc """
+  Get cached open orders.
+  """
+  @spec get_orders(GenServer.server()) :: map()
+  def get_orders(conn) do
+    GenServer.call(conn, :get_orders)
+  end
+
+  defp normalize_side(side) when side in [1, "buy", "b", "Buy", "BUY", "B", :buy], do: 1
+  defp normalize_side(side) when side in [2, "sell", "s", "Sell", "SELL", "S", :sell], do: 2
+  defp normalize_side(_), do: nil
+end

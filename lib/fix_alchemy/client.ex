@@ -451,6 +451,26 @@ defmodule FixAlchemy.Client do
     %{state | orders: orders, positions: positions, last_received: System.system_time(:second)}
   end
 
+  defp handle_typed_message("9", msg, state) do
+    cl_ord_id = Map.get(msg, :cl_ord_id)
+    orig_cl_ord_id = Map.get(msg, :orig_cl_ord_id)
+    cxl_rej_reason = Map.get(msg, :cxl_rej_reason)
+    text = Map.get(msg, :text)
+
+    Logger.warning("OrderCancelReject: order=#{orig_cl_ord_id || cl_ord_id}, reason=#{cxl_rej_reason}, text='#{text}'", source: state.process_name)
+    %{state | last_received: System.system_time(:second)}
+  end
+
+  defp handle_typed_message("j", msg, state) do
+    ref_seq_num = Map.get(msg, :ref_seq_num)
+    ref_msg_type = Map.get(msg, :ref_msg_type)
+    business_reject_reason = Map.get(msg, :business_reject_reason)
+    text = Map.get(msg, :text)
+
+    Logger.error("BusinessMessageReject: seq=#{ref_seq_num}, type=#{ref_msg_type}, reason=#{business_reject_reason}, text='#{text}'", source: state.process_name)
+    %{state | last_received: System.system_time(:second)}
+  end
+
   defp handle_typed_message("AO", msg, state) do
     text = Map.get(msg, :text)
     tot_num_reports = Map.get(msg, :tot_num_reports, "0")
@@ -638,6 +658,10 @@ defmodule FixAlchemy.Client do
 
   def handle_call(:get_orders, _from, state) do
     {:reply, state.orders, state}
+  end
+
+  def handle_call({:get_order, order_id}, _from, state) do
+    {:reply, Map.get(state.orders, order_id), state}
   end
 
   @doc """
@@ -885,6 +909,186 @@ defmodule FixAlchemy.Client do
       GenServer.cast(conn, {:request_positions, interval})
     else
       GenServer.cast(conn, :request_positions)
+    end
+  end
+
+  @doc """
+  Get a specific order by ID.
+
+  Returns the cached order data or nil if not found.
+
+  ## Examples
+
+      order = FixAlchemy.Client.get_order(conn, "EUR/USD_1735480000")
+  """
+  @spec get_order(GenServer.server(), binary()) :: map() | nil
+  def get_order(conn, order_id) do
+    GenServer.call(conn, {:get_order, order_id})
+  end
+
+  @doc """
+  Cancel a pending order.
+
+  ## Examples
+
+      FixAlchemy.Client.cancel_order(conn, "EUR/USD_1735480000")
+  """
+  @spec cancel_order(GenServer.server(), binary()) :: :ok
+  def cancel_order(conn, order_id) do
+    order = get_order(conn, order_id)
+
+    if order do
+      cancel_id = "CANCEL_#{DateTime.utc_now() |> DateTime.to_unix()}"
+      symbol = order[:symbol] || order.data[:symbol]
+      side = order[:side] || order.data[:side]
+
+      fields = [
+        {11, cancel_id},
+        {41, order_id},
+        {54, normalize_side(side)},
+        {55, symbol},
+        {60, timestamp()}
+      ]
+
+      send_custom_message(conn, {"F", fields})
+    else
+      Logger.warning("Order #{order_id} not found, cannot cancel")
+      :ok
+    end
+  end
+
+  @doc """
+  Modify a pending order's price and/or quantity.
+
+  ## Examples
+
+      FixAlchemy.Client.modify_order(conn, "EUR/USD_1735480000", price: "1.0850", size: 2000)
+  """
+  @spec modify_order(GenServer.server(), binary(), keyword()) :: :ok
+  def modify_order(conn, order_id, opts \\ []) do
+    order = get_order(conn, order_id)
+
+    if order do
+      replace_id = "MODIFY_#{DateTime.utc_now() |> DateTime.to_unix()}"
+      account = opts[:account] || get_account(conn)
+      symbol = order[:symbol] || order.data[:symbol]
+      side = order[:side] || order.data[:side]
+      size = opts[:size] || order[:order_qty] || order.data[:order_qty]
+      price = opts[:price]
+
+      fields = [
+        {1, account},
+        {11, replace_id},
+        {38, "#{size}"},
+        {41, order_id},
+        {54, normalize_side(side)},
+        {55, symbol},
+        {60, timestamp()}
+      ]
+
+      fields = if price do
+        fields ++ [{44, "#{price}"}]
+      else
+        fields
+      end
+
+      send_custom_message(conn, {"G", fields})
+    else
+      Logger.warning("Order #{order_id} not found, cannot modify")
+      :ok
+    end
+  end
+
+  @doc """
+  Place a limit order.
+
+  ## Examples
+
+      FixAlchemy.Client.limit_order(conn, "EUR/USD", 1000, :buy, "1.0850")
+      FixAlchemy.Client.limit_order(conn, "GBP/USD", 5000, :sell, "1.2650", time_in_force: "3")
+  """
+  @spec limit_order(GenServer.server(), binary(), integer(), atom() | binary(), binary(), keyword()) :: :ok
+  def limit_order(conn, symbol, size, side, price, opts \\ []) do
+    opts = opts
+    |> Keyword.put(:order_type, "2")
+    |> Keyword.put(:price, price)
+
+    fields = [
+      {1, opts[:account] || get_account(conn)},
+      {38, "#{size}"},
+      {11, opts[:order_id] || "#{symbol}_#{DateTime.utc_now() |> DateTime.to_unix()}"},
+      {40, "2"},
+      {44, "#{price}"},
+      {54, normalize_side(side)},
+      {55, symbol},
+      {59, opts[:time_in_force] || "1"},
+      {60, timestamp()}
+    ]
+
+    fields = if opts[:position_effect] do
+      fields ++ [{77, opts[:position_effect]}]
+    else
+      fields
+    end
+
+    send_custom_message(conn, {"D", fields})
+  end
+
+  @doc """
+  Place a stop order.
+
+  ## Examples
+
+      FixAlchemy.Client.stop_order(conn, "EUR/USD", 1000, :buy, "1.0900")
+      FixAlchemy.Client.stop_order(conn, "GBP/USD", 5000, :sell, "1.2600")
+  """
+  @spec stop_order(GenServer.server(), binary(), integer(), atom() | binary(), binary(), keyword()) :: :ok
+  def stop_order(conn, symbol, size, side, stop_price, opts \\ []) do
+    fields = [
+      {1, opts[:account] || get_account(conn)},
+      {38, "#{size}"},
+      {11, opts[:order_id] || "#{symbol}_#{DateTime.utc_now() |> DateTime.to_unix()}"},
+      {40, "3"},
+      {54, normalize_side(side)},
+      {55, symbol},
+      {59, opts[:time_in_force] || "1"},
+      {60, timestamp()},
+      {99, "#{stop_price}"}
+    ]
+
+    fields = if opts[:position_effect] do
+      fields ++ [{77, opts[:position_effect]}]
+    else
+      fields
+    end
+
+    send_custom_message(conn, {"D", fields})
+  end
+
+  @doc """
+  Get simplified account summary.
+
+  Returns key account metrics from the collateral report.
+
+  ## Examples
+
+      summary = FixAlchemy.Client.get_account_summary(conn)
+      # => %{balance: "10000", equity: "10050", margin_used: "200", margin_available: "9800"}
+  """
+  @spec get_account_summary(GenServer.server()) :: map() | nil
+  def get_account_summary(conn) do
+    collateral = get_collateral(conn)
+
+    if collateral do
+      %{
+        balance: collateral[:cash_out_standing] || collateral.data[:cash_out_standing],
+        equity: collateral[:end_cash] || collateral.data[:end_cash],
+        margin_used: collateral[:margin_excess] || collateral.data[:margin_excess],
+        unrealized_pl: collateral[:total_net_value] || collateral.data[:total_net_value],
+        account_id: collateral[:account] || collateral.data[:account]
+      }
+    else
+      nil
     end
   end
 

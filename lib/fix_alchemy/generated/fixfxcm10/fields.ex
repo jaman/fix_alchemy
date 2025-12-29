@@ -1975,5 +1975,5 @@ defmodule FixAlchemy.Generated.Fixfxcm10.Fields do
   def name_to_tag(:total_net_value), do: "900"
   def name_to_tag(:regist_id), do: "513"
   def name_to_tag(:assignment_unit), do: "745"
-  def name_to_tag(name), do: nil
+  def name_to_tag(_name), do: nil
 end

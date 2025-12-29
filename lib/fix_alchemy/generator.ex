@@ -177,7 +177,7 @@ defmodule FixAlchemy.Generator do
       def tag_to_name(tag), do: String.to_atom("field_" <> tag)
 
     #{name_to_tag_clauses}
-      def name_to_tag(name), do: nil
+      def name_to_tag(_name), do: nil
     end
     """
   end
@@ -234,10 +234,25 @@ defmodule FixAlchemy.Generator do
   end
 
   defp generate_messages_module(module_name, groups_module, spec_data) do
-    message_parsers =
+    message_data =
       spec_data.message_types
       |> Enum.map(fn {code, %{name: name, structure: structure}} ->
-        generate_message_parser(name, code, structure, groups_module, spec_data)
+        {code, name, structure}
+      end)
+      |> Enum.sort_by(fn {code, _, _} -> code end)
+
+    parse_dispatchers =
+      message_data
+      |> Enum.map(fn {code, name, _structure} ->
+        func_name = name |> Macro.underscore()
+        "  def parse(\"#{code}\", fields), do: parse_#{func_name}(fields)"
+      end)
+      |> Enum.join("\n")
+
+    message_parsers =
+      message_data
+      |> Enum.map(fn {_code, name, structure} ->
+        generate_message_parser_impl(name, structure, groups_module, spec_data)
       end)
       |> Enum.join("\n\n")
 
@@ -249,11 +264,10 @@ defmodule FixAlchemy.Generator do
 
       alias #{inspect(groups_module)}
 
-    #{message_parsers}
+    #{parse_dispatchers}
+      def parse(_msg_type, _fields), do: {:error, :unknown_message_type}
 
-      def parse(msg_type, _fields) do
-        {:error, {:unknown_message_type, msg_type}}
-      end
+    #{message_parsers}
     end
     """
   end
@@ -273,7 +287,7 @@ defmodule FixAlchemy.Generator do
     end)
   end
 
-  defp generate_message_parser(name, code, structure, _groups_module, spec_data) do
+  defp generate_message_parser_impl(name, structure, _groups_module, spec_data) do
     func_name = name |> Macro.underscore()
 
     expanded_structure = expand_components(structure, spec_data)
@@ -286,8 +300,10 @@ defmodule FixAlchemy.Generator do
       end)
       |> Enum.map(fn {:field, field_name, _required} ->
         field_atom = field_name |> Macro.underscore() |> String.to_atom()
-        "      #{field_atom}: Keyword.get(fields, :#{field_atom})"
+        {field_atom, "      #{field_atom}: Keyword.get(fields, :#{field_atom})"}
       end)
+      |> Enum.uniq_by(fn {field_atom, _} -> field_atom end)
+      |> Enum.map(fn {_, extraction} -> extraction end)
       |> Enum.join(",\n")
 
     has_groups = Enum.any?(expanded_structure, fn
@@ -303,8 +319,10 @@ defmodule FixAlchemy.Generator do
       end)
       |> Enum.map(fn {:group, group_name, _required, _structure} ->
         group_atom = group_name |> Macro.underscore() |> String.to_atom()
-        "      #{group_atom}: Groups.parse_#{Macro.underscore(group_name)}(fields)"
+        {group_atom, "      #{group_atom}: Groups.parse_#{Macro.underscore(group_name)}(fields)"}
       end)
+      |> Enum.uniq_by(fn {group_atom, _} -> group_atom end)
+      |> Enum.map(fn {_, extraction} -> extraction end)
       |> Enum.join(",\n")
     else
       ""
@@ -315,10 +333,6 @@ defmodule FixAlchemy.Generator do
       |> Enum.join(",\n")
 
     """
-      def parse("#{code}", fields) do
-        parse_#{func_name}(fields)
-      end
-
       def parse_#{func_name}(fields) do
         %{
     #{all_extractions}

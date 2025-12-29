@@ -236,6 +236,69 @@ defmodule FixAlchemy do
   defdelegate get_orders(conn), to: Client
 
   @doc """
+  Get a specific order by ID.
+  """
+  @spec get_order(GenServer.server(), binary()) :: map() | nil
+  defdelegate get_order(conn, order_id), to: Client
+
+  @doc """
+  Cancel a pending order.
+
+  ## Examples
+
+      FixAlchemy.cancel_order(conn, "EUR/USD_1735480000")
+  """
+  @spec cancel_order(GenServer.server(), binary()) :: :ok
+  defdelegate cancel_order(conn, order_id), to: Client
+
+  @doc """
+  Modify a pending order's price and/or quantity.
+
+  ## Examples
+
+      FixAlchemy.modify_order(conn, "EUR/USD_1735480000", price: "1.0850")
+      FixAlchemy.modify_order(conn, "EUR/USD_1735480000", size: 2000)
+      FixAlchemy.modify_order(conn, "EUR/USD_1735480000", price: "1.0850", size: 2000)
+  """
+  @spec modify_order(GenServer.server(), binary(), keyword()) :: :ok
+  defdelegate modify_order(conn, order_id, opts \\ []), to: Client
+
+  @doc """
+  Place a limit order.
+
+  ## Examples
+
+      FixAlchemy.limit_order(conn, "EUR/USD", 1000, :buy, "1.0850")
+      FixAlchemy.limit_order(conn, "GBP/USD", 5000, :sell, "1.2650", time_in_force: "3")
+  """
+  @spec limit_order(GenServer.server(), binary(), integer(), atom() | binary(), binary(), keyword()) :: :ok
+  defdelegate limit_order(conn, symbol, size, side, price, opts \\ []), to: Client
+
+  @doc """
+  Place a stop order.
+
+  ## Examples
+
+      FixAlchemy.stop_order(conn, "EUR/USD", 1000, :buy, "1.0900")
+      FixAlchemy.stop_order(conn, "GBP/USD", 5000, :sell, "1.2600")
+  """
+  @spec stop_order(GenServer.server(), binary(), integer(), atom() | binary(), binary(), keyword()) :: :ok
+  defdelegate stop_order(conn, symbol, size, side, stop_price, opts \\ []), to: Client
+
+  @doc """
+  Get simplified account summary.
+
+  Returns key account metrics from the collateral report.
+
+  ## Examples
+
+      summary = FixAlchemy.get_account_summary(conn)
+      # => %{balance: "10000", equity: "10050", margin_used: "200", unrealized_pl: "50", account_id: "..."}
+  """
+  @spec get_account_summary(GenServer.server()) :: map() | nil
+  defdelegate get_account_summary(conn), to: Client
+
+  @doc """
   Send a custom FIX message.
 
   ## Examples

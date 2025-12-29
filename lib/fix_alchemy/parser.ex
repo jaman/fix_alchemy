@@ -152,6 +152,27 @@ defmodule FixAlchemy.Parser do
     end
   end
 
+  defp parse_one(data) when byte_size(data) < 12 do
+    {:incomplete, data}
+  end
+
+  defp parse_one(data) do
+    case :binary.match(data, "8=FIX.") do
+      {pos, _len} when pos > 0 ->
+        # Found valid message start, skip junk and try again
+        <<_junk::binary-size(pos), rest::binary>> = data
+        parse_one(rest)
+
+      {0, _len} ->
+        # This shouldn't happen - would have matched earlier patterns
+        {:error, :invalid_fix_header}
+
+      :nomatch ->
+        # No valid FIX message found - likely incomplete
+        {:incomplete, data}
+    end
+  end
+
   # Helper for fallback path: extract body length (1-5 digits)
   defp extract_body_length(<<len::binary-size(1), @soh, rest::binary>>, data) do
     extract_message_body(String.to_integer(len), rest, data)
@@ -175,29 +196,6 @@ defmodule FixAlchemy.Parser do
 
   defp extract_body_length(_data, original) do
     {:incomplete, original}
-  end
-
-  # Not a valid FIX message start
-  defp parse_one(data) when byte_size(data) < 12 do
-    {:incomplete, data}
-  end
-
-  # Data doesn't start with valid FIX header - search for next valid message
-  defp parse_one(data) do
-    case :binary.match(data, "8=FIX.") do
-      {pos, _len} when pos > 0 ->
-        # Found valid message start, skip junk and try again
-        <<_junk::binary-size(pos), rest::binary>> = data
-        parse_one(rest)
-
-      {0, _len} ->
-        # This shouldn't happen - would have matched earlier patterns
-        {:error, :invalid_fix_header}
-
-      :nomatch ->
-        # No valid FIX message found - likely incomplete
-        {:incomplete, data}
-    end
   end
 
   # Extract complete message based on body length
@@ -306,25 +304,19 @@ defmodule FixAlchemy.Parser do
   end
 
   @doc """
-  Clean up ETS tables when parser is no longer needed.
+  Cleanup is no longer needed with generated modules.
 
-  ## Parameters
-    * `spec_hash` - Spec hash to clean up specific tables, or nil to clean up all FIX tables
+  Generated modules are compiled .beam files that persist across sessions.
+  This function is kept for backward compatibility but does nothing.
 
   ## Examples
 
       iex> Parser.cleanup(spec_hash)
       :ok
 
-      iex> Parser.cleanup()  # Clean up all FIX tables
+      iex> Parser.cleanup()
       :ok
   """
   @spec cleanup(integer() | nil) :: :ok
-  @doc """
-  Cleanup is no longer needed with generated modules.
-
-  Generated modules are compiled .beam files that persist across sessions.
-  This function is kept for backward compatibility but does nothing.
-  """
   def cleanup(_spec_name_or_nil \\ nil), do: :ok
 end

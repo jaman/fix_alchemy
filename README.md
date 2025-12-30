@@ -58,6 +58,62 @@ instruments = FixAlchemy.list_instruments(client)
 FixAlchemy.disconnect(client)
 ```
 
+## Backend Architecture
+
+FIXAlchemy implements the `TradingBackend` behavior, providing a standardized interface for trading platforms. This allows your application to swap between different broker protocols (FIX, REST, WebSocket) without changing application code.
+
+### Using the Backend Interface
+
+```elixir
+# Connect using the backend adapter
+{:ok, conn} = TradingBackend.FIXAdapter.connect(
+  host: "fixdemo.fxcorporate.com",
+  port: 9043,
+  username: "demo_user",
+  sender_comp_id: "CLIENT1",
+  spec_file: "FIXFXCM10.xml"
+)
+
+# All operations return consistent {:ok, result} | {:error, reason} tuples
+{:ok, order_id} = TradingBackend.FIXAdapter.market_order(conn, "EUR/USD", 1000, :buy)
+{:ok, positions} = TradingBackend.FIXAdapter.get_positions(conn)
+{:ok, summary} = TradingBackend.FIXAdapter.get_account_summary(conn)
+```
+
+### Multi-Backend Support
+
+The `TradingBackend` behavior enables connecting to multiple brokers simultaneously:
+
+```elixir
+# Connect to different brokers
+{:ok, fxcm} = TradingBackend.FIXAdapter.connect(fxcm_opts)
+{:ok, oanda} = TradingBackend.OandaAdapter.connect(oanda_opts)  # Future
+
+# Execute on specific backends
+TradingBackend.FIXAdapter.market_order(fxcm, "EUR/USD", 1000, :buy)
+TradingBackend.OandaAdapter.market_order(oanda, "EUR/USD", 1000, :buy)
+```
+
+### Implementing Custom Backends
+
+To add support for a new broker protocol, implement the `TradingBackend` behavior:
+
+```elixir
+defmodule TradingBackend.MyBrokerAdapter do
+  @behaviour TradingBackend
+
+  @impl true
+  def connect(opts), do: # Your implementation
+
+  @impl true
+  def market_order(conn, instrument, size, side, opts), do: # Your implementation
+
+  # ... implement all required callbacks
+end
+```
+
+See `TradingBackend` module documentation for the complete behavior specification.
+
 ## FIX Specification Configuration
 
 FIXAlchemy uses XML spec files to dynamically load field and message type definitions. This allows support for any FIX version and broker-specific extensions.

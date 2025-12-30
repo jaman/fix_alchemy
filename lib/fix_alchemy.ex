@@ -190,9 +190,12 @@ defmodule FixAlchemy do
 
   Positions will be received asynchronously and stored in the client state.
   Use `get_positions/1` to retrieve them.
+
+  ## Options
+    * `:interval` - If provided, requests positions every N milliseconds
   """
-  @spec request_positions(GenServer.server()) :: :ok
-  defdelegate request_positions(conn), to: Client
+  @spec request_positions(GenServer.server(), keyword()) :: :ok
+  def request_positions(conn, opts \\ []), do: Client.request_positions(conn, opts)
 
   @doc """
   Get all cached positions.

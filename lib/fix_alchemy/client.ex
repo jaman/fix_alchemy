@@ -417,7 +417,7 @@ defmodule FixAlchemy.Client do
       Phoenix.PubSub.broadcast(
         state.pubsub_module,
         state.pubsub_topic,
-        {:market_data_update, data.sym, data}
+        {:market_data_update, state.connection_id, data.sym, data}
       )
     end
 

@@ -65,7 +65,14 @@ defmodule FixAlchemy.TradingBackend do
           name: :password,
           type: :password,
           label: "Password",
-          required: true
+          required: false
+        },
+        %{
+          name: :account,
+          type: :string,
+          label: "Account ID",
+          required: false,
+          description: "Account ID (if not auto-discovered via CollateralReport)"
         },
         %{
           name: :sender_comp_id,
@@ -135,7 +142,7 @@ defmodule FixAlchemy.TradingBackend do
     base_opts =
       if Keyword.has_key?(base_opts, :two_step_login) do
         value = Keyword.get(base_opts, :two_step_login)
-        base_opts |> Keyword.delete(:two_step_login) |> Keyword.put(:user_on_login, value)
+        base_opts |> Keyword.delete(:two_step_login) |> Keyword.put(:user_on_login, not value)
       else
         base_opts
       end
@@ -209,13 +216,17 @@ defmodule FixAlchemy.TradingBackend do
     Logger.debug("FixAlchemy: Stopping FIX client for connection: #{connection_id}")
 
     case Registry.lookup(FixAlchemy.Registry, {connection_id, :trading}) do
-      [{pid, _}] -> GenServer.stop(pid)
-      [] -> :ok
+      [{pid, _}] ->
+        DynamicSupervisor.terminate_child(FixAlchemy.ClientSupervisor, pid)
+      [] ->
+        :ok
     end
 
     case Registry.lookup(FixAlchemy.Registry, {connection_id, :md}) do
-      [{pid, _}] -> GenServer.stop(pid)
-      [] -> :ok
+      [{pid, _}] ->
+        DynamicSupervisor.terminate_child(FixAlchemy.ClientSupervisor, pid)
+      [] ->
+        :ok
     end
 
     :ok
@@ -273,12 +284,55 @@ defmodule FixAlchemy.TradingBackend do
     end)
   end
 
+  @doc """
+  Get positions in platform standard format.
+
+  ## TradingBackend Standard Format
+
+  Returns positions with:
+    - broker_position_id: String (unique position identifier)
+    - symbol: String (platform format with /, e.g. "EUR/USD")
+    - side: :long | :short
+    - quantity: Float (position size)
+    - entry_price: Float (average entry price)
+    - current_price: Float (current market price, same as entry if unavailable)
+    - unrealized_pnl: Float (unrealized P&L, 0 if unavailable)
+  """
   def get_positions(connection_id) do
     with_client(connection_id, fn pid ->
       positions = FixAlchemy.Client.get_positions(pid)
-      {:ok, positions || []}
+
+      transformed_positions =
+        positions
+        |> Enum.map(fn {_id, pos} -> transform_position_to_platform(pos) end)
+
+      {:ok, transformed_positions}
     end)
   end
+
+  defp transform_position_to_platform(pos) do
+    entry_price = parse_position_float(pos.avg_price)
+    side = if pos.side == :buy, do: :long, else: :short
+
+    %{
+      broker_position_id: pos.position_id || "unknown",
+      symbol: pos.symbol || "N/A",
+      side: side,
+      quantity: parse_position_float(pos.size),
+      entry_price: entry_price,
+      current_price: entry_price,
+      unrealized_pnl: parse_position_float(pos.unrealized_pl)
+    }
+  end
+
+  defp parse_position_float(nil), do: 0.0
+  defp parse_position_float(value) when is_binary(value) do
+    case Float.parse(value) do
+      {float, _} -> float
+      :error -> 0.0
+    end
+  end
+  defp parse_position_float(value) when is_number(value), do: value
 
   def request_collateral(connection_id) do
     with_client(connection_id, fn pid ->

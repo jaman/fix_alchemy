@@ -60,11 +60,11 @@ defmodule FixAlchemy.Generator do
 
     case check_cache(cache_key) do
       {:cached, modules} ->
-        Logger.debug("Using cached generated modules for #{Path.basename(spec_file)}")
+        #        Logger.debug("Using cached generated modules for #{Path.basename(spec_file)}")
         {:ok, modules}
 
       :generate ->
-        Logger.info("Generating modules from #{Path.basename(spec_file)}")
+        #        Logger.info("Generating modules from #{Path.basename(spec_file)}")
         do_generate(abs_path, cache_key)
     end
   end
@@ -126,8 +126,8 @@ defmodule FixAlchemy.Generator do
 
     [{^fields_module, _}, {^groups_module, _}, {^messages_module, _}] =
       Code.compile_file(fields_file) ++
-      Code.compile_file(groups_file) ++
-      Code.compile_file(messages_file)
+        Code.compile_file(groups_file) ++
+        Code.compile_file(messages_file)
 
     modules = [fields_module, groups_module, messages_module]
 
@@ -139,10 +139,11 @@ defmodule FixAlchemy.Generator do
   defp update_cache(cache_key, modules) do
     cache_path = Path.join(@generated_dir, @cache_file)
 
-    cache_data = case File.read(cache_path) do
-      {:ok, content} -> :erlang.binary_to_term(content)
-      {:error, _} -> %{}
-    end
+    cache_data =
+      case File.read(cache_path) do
+        {:ok, content} -> :erlang.binary_to_term(content)
+        {:error, _} -> %{}
+      end
 
     updated_cache = Map.put(cache_data, cache_key, modules)
 
@@ -228,6 +229,7 @@ defmodule FixAlchemy.Generator do
     |> Enum.flat_map(fn
       {:group, group_name, _required, nested_structure} ->
         [group_name | extract_groups_from_structure(nested_structure)]
+
       _ ->
         []
     end)
@@ -280,8 +282,10 @@ defmodule FixAlchemy.Generator do
           nil -> []
           comp_structure -> expand_components(comp_structure, spec_data)
         end
+
       {:group, group_name, required, group_structure} ->
         [{:group, group_name, required, expand_components(group_structure, spec_data)}]
+
       other ->
         [other]
     end)
@@ -306,29 +310,34 @@ defmodule FixAlchemy.Generator do
       |> Enum.map(fn {_, extraction} -> extraction end)
       |> Enum.join(",\n")
 
-    has_groups = Enum.any?(expanded_structure, fn
-      {:group, _, _, _} -> true
-      _ -> false
-    end)
-
-    group_extractions = if has_groups do
-      expanded_structure
-      |> Enum.filter(fn
+    has_groups =
+      Enum.any?(expanded_structure, fn
         {:group, _, _, _} -> true
         _ -> false
       end)
-      |> Enum.map(fn {:group, group_name, _required, _structure} ->
-        group_atom = group_name |> Macro.underscore() |> String.to_atom()
-        {group_atom, "      #{group_atom}: Groups.parse_#{Macro.underscore(group_name)}(fields)"}
-      end)
-      |> Enum.uniq_by(fn {group_atom, _} -> group_atom end)
-      |> Enum.map(fn {_, extraction} -> extraction end)
-      |> Enum.join(",\n")
-    else
-      ""
-    end
 
-    all_extractions = [field_extractions, group_extractions]
+    group_extractions =
+      if has_groups do
+        expanded_structure
+        |> Enum.filter(fn
+          {:group, _, _, _} -> true
+          _ -> false
+        end)
+        |> Enum.map(fn {:group, group_name, _required, _structure} ->
+          group_atom = group_name |> Macro.underscore() |> String.to_atom()
+
+          {group_atom,
+           "      #{group_atom}: Groups.parse_#{Macro.underscore(group_name)}(fields)"}
+        end)
+        |> Enum.uniq_by(fn {group_atom, _} -> group_atom end)
+        |> Enum.map(fn {_, extraction} -> extraction end)
+        |> Enum.join(",\n")
+      else
+        ""
+      end
+
+    all_extractions =
+      [field_extractions, group_extractions]
       |> Enum.reject(&(&1 == ""))
       |> Enum.join(",\n")
 

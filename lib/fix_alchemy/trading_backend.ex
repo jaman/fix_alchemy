@@ -135,7 +135,7 @@ defmodule FixAlchemy.TradingBackend do
   """
   def connect(connection_id, config) do
     require Logger
-    Logger.debug("FixAlchemy: Starting FIX client for connection: #{connection_id}")
+    #    Logger.debug("FixAlchemy: Starting FIX client for connection: #{connection_id}")
 
     base_opts = config
 
@@ -160,11 +160,13 @@ defmodule FixAlchemy.TradingBackend do
     host_md = Keyword.get(config, :host_md)
     port_md = Keyword.get(config, :port_md)
 
-    dual_session = sender_comp_id_md != nil && sender_comp_id_md != "" &&
-                   host_md != nil && host_md != "" &&
-                   port_md != nil
+    dual_session =
+      sender_comp_id_md != nil && sender_comp_id_md != "" &&
+        host_md != nil && host_md != "" &&
+        port_md != nil
 
-    base_opts = base_opts
+    base_opts =
+      base_opts
       |> Keyword.put(:connection_id, connection_id)
       |> Keyword.put(:pubsub_module, TradeAlchemy.PubSub)
       |> Keyword.put(:pubsub_topic, "position:#{connection_id}")
@@ -173,25 +175,32 @@ defmodule FixAlchemy.TradingBackend do
       |> Keyword.delete(:port_md)
 
     if dual_session do
-      Logger.debug("FixAlchemy: Starting dual-session mode (trading + MD)")
-      Logger.debug("  Trading: #{Keyword.get(config, :host)}:#{Keyword.get(config, :port)}")
-      Logger.debug("  MD: #{host_md}:#{port_md}")
+      #      Logger.debug("FixAlchemy: Starting dual-session mode (trading + MD)")
+      #      Logger.debug("  Trading: #{Keyword.get(config, :host)}:#{Keyword.get(config, :port)}")
+      #      Logger.debug("  MD: #{host_md}:#{port_md}")
 
       trading_opts = Keyword.put(base_opts, :session_type, :trading)
-      md_opts = base_opts
+
+      md_opts =
+        base_opts
         |> Keyword.put(:session_type, :md)
         |> Keyword.put(:sender_comp_id, sender_comp_id_md)
         |> Keyword.put(:host, host_md)
         |> Keyword.put(:port, port_md)
 
       with {:ok, trading_pid} <- start_session({connection_id, :trading}, trading_opts),
-           {:ok, _md_pid} <- start_session({connection_id, :md}, md_opts) do
+           {:ok, _md_pid} <- start_session({connection_id, :md}, md_opts),
+           {:ok, _tracker_pid} <- start_position_tracker(connection_id, config) do
         {:ok, trading_pid}
       end
     else
-      Logger.debug("FixAlchemy: Starting single-session mode")
+      #      Logger.debug("FixAlchemy: Starting single-session mode")
       trading_opts = Keyword.put(base_opts, :session_type, :trading)
-      start_session({connection_id, :trading}, trading_opts)
+
+      with {:ok, trading_pid} <- start_session({connection_id, :trading}, trading_opts),
+           {:ok, _tracker_pid} <- start_position_tracker(connection_id, config) do
+        {:ok, trading_pid}
+      end
     end
   end
 
@@ -202,6 +211,23 @@ defmodule FixAlchemy.TradingBackend do
 
       [] ->
         child_spec = {FixAlchemy.Client, opts}
+        DynamicSupervisor.start_child(FixAlchemy.ClientSupervisor, child_spec)
+    end
+  end
+
+  defp start_position_tracker(connection_id, config) do
+    case Registry.lookup(FixAlchemy.Registry, {connection_id, :position_tracker}) do
+      [{pid, _}] when is_pid(pid) ->
+        {:ok, pid}
+
+      [] ->
+        tracker_opts = [
+          connection_id: connection_id,
+          base_currency: Keyword.get(config, :base_currency, "USD"),
+          initial_balance: Keyword.get(config, :initial_balance, 10_000.0)
+        ]
+
+        child_spec = {FixAlchemy.PositionTracker, tracker_opts}
         DynamicSupervisor.start_child(FixAlchemy.ClientSupervisor, child_spec)
     end
   end
@@ -218,6 +244,7 @@ defmodule FixAlchemy.TradingBackend do
     case Registry.lookup(FixAlchemy.Registry, {connection_id, :trading}) do
       [{pid, _}] ->
         DynamicSupervisor.terminate_child(FixAlchemy.ClientSupervisor, pid)
+
       [] ->
         :ok
     end
@@ -225,6 +252,15 @@ defmodule FixAlchemy.TradingBackend do
     case Registry.lookup(FixAlchemy.Registry, {connection_id, :md}) do
       [{pid, _}] ->
         DynamicSupervisor.terminate_child(FixAlchemy.ClientSupervisor, pid)
+
+      [] ->
+        :ok
+    end
+
+    case Registry.lookup(FixAlchemy.Registry, {connection_id, :position_tracker}) do
+      [{pid, _}] ->
+        DynamicSupervisor.terminate_child(FixAlchemy.ClientSupervisor, pid)
+
       [] ->
         :ok
     end
@@ -250,13 +286,27 @@ defmodule FixAlchemy.TradingBackend do
 
   def send_order(connection_id, order_params) do
     with_client(connection_id, fn pid ->
-      FixAlchemy.Client.order(
+      order_id = "#{order_params.symbol}_#{DateTime.utc_now() |> DateTime.to_unix()}"
+
+      result = FixAlchemy.Client.order(
         pid,
         order_params.symbol,
         order_params.quantity,
         order_params.side,
-        account: order_params.account
+        account: order_params.account,
+        order_id: order_id
       )
+
+      case result do
+        :ok ->
+          {:ok, %{
+            order_id: order_id,
+            status: :pending,
+            filled_quantity: 0.0,
+            average_fill_price: 0.0
+          }}
+        other -> other
+      end
     end)
   end
 
@@ -315,23 +365,26 @@ defmodule FixAlchemy.TradingBackend do
     side = if pos.side == :buy, do: :long, else: :short
 
     %{
-      broker_position_id: pos.position_id || "unknown",
+      id: pos.position_id || "unknown",
       symbol: pos.symbol || "N/A",
       side: side,
       quantity: parse_position_float(pos.size),
       entry_price: entry_price,
       current_price: entry_price,
-      unrealized_pnl: parse_position_float(pos.unrealized_pl)
+      unrealized_pnl: parse_position_float(pos.unrealized_pl),
+      order_id: nil
     }
   end
 
   defp parse_position_float(nil), do: 0.0
+
   defp parse_position_float(value) when is_binary(value) do
     case Float.parse(value) do
       {float, _} -> float
       :error -> 0.0
     end
   end
+
   defp parse_position_float(value) when is_number(value), do: value
 
   def request_collateral(connection_id) do
@@ -366,6 +419,10 @@ defmodule FixAlchemy.TradingBackend do
       market_data = FixAlchemy.Client.list_instruments(pid)
       {:ok, %{market_data: market_data}}
     end)
+  end
+
+  def get_trade_history(_connection_id, _opts \\ []) do
+    {:ok, []}
   end
 
   defp with_client(connection_id, fun) do

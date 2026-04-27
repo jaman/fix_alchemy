@@ -109,22 +109,23 @@ defmodule FixAlchemy.SpecParser do
 
     cache_key = {abs_path, mtime}
 
-    spec_data = case :dets.lookup(@dets_table, cache_key) do
-      [{^cache_key, cached_spec}] ->
-        Logger.debug("Using cached FIX spec for #{Path.basename(spec_file)}")
-        cached_spec
+    spec_data =
+      case :dets.lookup(@dets_table, cache_key) do
+        [{^cache_key, cached_spec}] ->
+          #        Logger.debug("Using cached FIX spec for #{Path.basename(spec_file)}")
+          cached_spec
 
-      [] ->
-        Logger.info("Parsing FIX spec #{Path.basename(spec_file)}")
-        case parse_spec_file(abs_path) do
-          {:ok, spec_data} ->
-            :dets.insert(@dets_table, {cache_key, spec_data})
-            spec_data
+        [] ->
+          #        Logger.info("Parsing FIX spec #{Path.basename(spec_file)}")
+          case parse_spec_file(abs_path) do
+            {:ok, spec_data} ->
+              :dets.insert(@dets_table, {cache_key, spec_data})
+              spec_data
 
-          {:error, reason} ->
-            raise "Failed to parse FIX spec '#{spec_file}': #{inspect(reason)}"
-        end
-    end
+            {:error, reason} ->
+              raise "Failed to parse FIX spec '#{spec_file}': #{inspect(reason)}"
+          end
+      end
 
     populate_ets_tables(spec_data, spec_file)
   end
@@ -132,8 +133,9 @@ defmodule FixAlchemy.SpecParser do
   defp ensure_dets_open do
     case :dets.info(@dets_table) do
       :undefined ->
-        {:ok, @dets_table} = :dets.open_file(@dets_table, [file: @dets_file, type: :set])
+        {:ok, @dets_table} = :dets.open_file(@dets_table, file: @dets_file, type: :set)
         :ok
+
       _ ->
         :ok
     end
@@ -287,7 +289,8 @@ defmodule FixAlchemy.SpecParser do
   defp get_child_elements(_), do: []
 
   # Get an attribute value from an XML element
-  defp get_attribute({:xmlElement, _, _, _, _, _, _, attributes, _, _, _, _}, attr_name) when is_binary(attr_name) do
+  defp get_attribute({:xmlElement, _, _, _, _, _, _, attributes, _, _, _, _}, attr_name)
+       when is_binary(attr_name) do
     # Convert string attribute name to atom for matching
     attr_atom = String.to_atom(attr_name)
 

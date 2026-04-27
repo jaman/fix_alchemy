@@ -30,7 +30,8 @@ defmodule FixAlchemy.Client do
 
   alias FixAlchemy.Parser
 
-  use FixAlchemy.FixHelpers, spec_path: Path.join([File.cwd!(), "..", "FIXFXCM10.xml"]) |> Path.expand()
+  use FixAlchemy.FixHelpers,
+    spec_path: Path.join([File.cwd!(), "..", "FIXFXCM10.xml"]) |> Path.expand()
 
   @enforce_keys [:host, :port, :username, :sender_comp_id]
   defstruct [
@@ -63,7 +64,8 @@ defmodule FixAlchemy.Client do
     user_on_login: false,
     logged_in: false,
     market_data_updates: 0,
-    rejected_message_types: MapSet.new()
+    rejected_message_types: MapSet.new(),
+    pending_subscriptions: []
   ]
 
   @type t :: %__MODULE__{}
@@ -128,8 +130,9 @@ defmodule FixAlchemy.Client do
 
         base_state = struct!(__MODULE__, struct_opts)
 
-        state = %{base_state |
-            buffer: <<>>,
+        state = %{
+          base_state
+          | buffer: <<>>,
             socket: socket,
             seq: seq_fn,
             session_type: session_type,
@@ -141,7 +144,7 @@ defmodule FixAlchemy.Client do
             positions: %{},
             orders: %{},
             market_data_updates: 0
-          }
+        }
 
         Logger.info("TCP connected to #{opts[:host]}:#{opts[:port]} [#{session_type}]",
           source: state.process_name
@@ -161,6 +164,7 @@ defmodule FixAlchemy.Client do
     if state.socket do
       :gen_tcp.close(state.socket)
     end
+
     :ok
   end
 
@@ -192,25 +196,36 @@ defmodule FixAlchemy.Client do
   end
 
   def handle_info({:subscribe_market_data, instruments, pubsub_module, pubsub_topic}, state) do
+    new_state = %{state | pubsub_module: pubsub_module, pubsub_topic: pubsub_topic}
+
     if state.logged_in do
       no_symbols = length(instruments)
       symbols = Enum.map(instruments, &{55, &1})
 
-      send_message(state, "V", [
-        {262, "md_#{no_symbols}"},
-        {263, "1"},
-        {264, "1"},
-        {265, "1"},
-        {267, "2"},
-        {269, "0"},
-        {269, "1"},
-        {146, "#{no_symbols}"}
-      ] ++ symbols)
-    else
-      Logger.warning("Cannot subscribe to market data - not logged in yet", source: state.process_name)
-    end
+      send_message(
+        state,
+        "V",
+        [
+          {262, "md_#{no_symbols}"},
+          {263, "1"},
+          {264, "1"},
+          {265, "1"},
+          {267, "2"},
+          {269, "0"},
+          {269, "1"},
+          {146, "#{no_symbols}"}
+        ] ++ symbols
+      )
 
-    {:noreply, %{state | pubsub_module: pubsub_module, pubsub_topic: pubsub_topic}}
+      {:noreply, new_state}
+    else
+      Logger.warning("Cannot subscribe to market data - not logged in yet, adding to pending list",
+        source: state.process_name
+      )
+
+      pending = new_state.pending_subscriptions ++ instruments
+      {:noreply, %{new_state | pending_subscriptions: pending}}
+    end
   end
 
   def handle_info({:unsubscribe_market_data, instruments}, state) do
@@ -235,18 +250,17 @@ defmodule FixAlchemy.Client do
     raw_data = state.buffer <> msg
     {buff, messages} = Parser.parse(raw_data)
 
-#    if messages != [] do
-#      Logger.debug("Parsed #{length(messages)} message(s) from buffer", source: state.process_name)
-#    end
+    #    if messages != [] do
+    #      Logger.debug("Parsed #{length(messages)} message(s) from buffer", source: state.process_name)
+    #    end
 
     state =
       messages
       |> Enum.reduce(state, fn msg, state ->
         parsed = Parser.process_message(msg, state.spec_name)
-        msg_type = Map.get(parsed, :msg_type, "?")
+        _msg_type = Map.get(parsed, :msg_type, "?")
 
-        msg_readable = String.replace(msg, <<1>>, "|")
-        Logger.debug("Received #{msg_type}: #{msg_readable}", source: state.process_name)
+        _msg_readable = String.replace(msg, <<1>>, "|")
 
         handle_message(parsed, state)
       end)
@@ -298,6 +312,7 @@ defmodule FixAlchemy.Client do
 
   defp handle_typed_message("A", _msg, %{user_on_login: false} = state) do
     Logger.info("Logon accepted, sending UserRequest", source: state.process_name)
+
     send_message(state, "BE", [
       {553, state.username},
       {554, state.password},
@@ -311,12 +326,24 @@ defmodule FixAlchemy.Client do
   defp handle_typed_message("A", _msg, %{user_on_login: true} = state) do
     cond do
       MapSet.member?(state.rejected_message_types, "BB") ->
-        Logger.info("Logon accepted, CollateralReport unsupported - marking as logged in", source: state.process_name)
-        %{state | logged_in: true, last_received: System.system_time(:second)}
+        Logger.info("Logon accepted, CollateralReport unsupported - marking as logged in",
+          source: state.process_name
+        )
+
+        state
+        |> Map.put(:logged_in, true)
+        |> Map.put(:last_received, System.system_time(:second))
+        |> process_pending_subscriptions()
 
       state.account && state.account != "" ->
-        Logger.info("Logon accepted, using configured account: #{state.account}", source: state.process_name)
-        %{state | logged_in: true, last_received: System.system_time(:second)}
+        Logger.info("Logon accepted, using configured account: #{state.account}",
+          source: state.process_name
+        )
+
+        state
+        |> Map.put(:logged_in, true)
+        |> Map.put(:last_received, System.system_time(:second))
+        |> process_pending_subscriptions()
 
       true ->
         Logger.info("Logon accepted, requesting collateral report", source: state.process_name)
@@ -328,15 +355,31 @@ defmodule FixAlchemy.Client do
   defp handle_typed_message("BF", _msg, state) do
     cond do
       MapSet.member?(state.rejected_message_types, "BB") ->
-        Logger.info("User request acknowledged, CollateralReport unsupported - marking as logged in", source: state.process_name)
-        %{state | logged_in: true, last_received: System.system_time(:second)}
+        Logger.info(
+          "User request acknowledged, CollateralReport unsupported - marking as logged in",
+          source: state.process_name
+        )
+
+        state
+        |> Map.put(:logged_in, true)
+        |> Map.put(:last_received, System.system_time(:second))
+        |> process_pending_subscriptions()
 
       state.account && state.account != "" ->
-        Logger.info("User request acknowledged, using configured account: #{state.account}", source: state.process_name)
-        %{state | logged_in: true, last_received: System.system_time(:second)}
+        Logger.info("User request acknowledged, using configured account: #{state.account}",
+          source: state.process_name
+        )
+
+        state
+        |> Map.put(:logged_in, true)
+        |> Map.put(:last_received, System.system_time(:second))
+        |> process_pending_subscriptions()
 
       true ->
-        Logger.info("User request acknowledged, requesting collateral report", source: state.process_name)
+        Logger.info("User request acknowledged, requesting collateral report",
+          source: state.process_name
+        )
+
         send_message(state, "BB", [{263, "1"}, {909, "3"}])
         %{state | last_received: System.system_time(:second)}
     end
@@ -346,8 +389,8 @@ defmodule FixAlchemy.Client do
     Logger.info("Collateral report received - fully logged in", source: state.process_name)
     collateral = Map.delete(msg, :raw)
 
-#    Logger.debug("BG message keys: #{inspect(Map.keys(collateral))}")
-#    Logger.debug("BG collateral data: #{inspect(collateral)}")
+    #    Logger.debug("BG message keys: #{inspect(Map.keys(collateral))}")
+    #    Logger.debug("BG collateral data: #{inspect(collateral)}")
 
     Logger.info("Requesting positions and orders", source: state.process_name)
 
@@ -365,18 +408,23 @@ defmodule FixAlchemy.Client do
     ])
 
     ord_req_id = "orders_#{System.system_time(:millisecond)}"
+
     send_message(state, "AF", [
       {584, ord_req_id},
       {585, "7"}
     ])
 
-    %{state | logged_in: true, collateral: collateral, last_received: System.system_time(:second)}
+    state
+    |> Map.put(:logged_in, true)
+    |> Map.put(:collateral, collateral)
+    |> Map.put(:last_received, System.system_time(:second))
+    |> process_pending_subscriptions()
   end
 
   defp handle_typed_message("BA", msg, state) do
     Logger.info("CollateralReport (BA) received", source: state.process_name)
-#    Logger.debug("BA message keys: #{inspect(Map.keys(msg))}")
-#    Logger.debug("BA message data: #{inspect(msg)}")
+    #    Logger.debug("BA message keys: #{inspect(Map.keys(msg))}")
+    #    Logger.debug("BA message data: #{inspect(msg)}")
 
     account = Map.get(msg, :account)
     Logger.debug("Extracted account from BA: #{inspect(account)}")
@@ -384,7 +432,12 @@ defmodule FixAlchemy.Client do
     collateral = Map.delete(msg, :raw)
     Logger.debug("Storing collateral from BA message")
 
-    %{state | last_received: System.system_time(:second), account: account, collateral: collateral}
+    %{
+      state
+      | last_received: System.system_time(:second),
+        account: account,
+        collateral: collateral
+    }
   end
 
   defp handle_typed_message("y", msg, state) do
@@ -415,12 +468,17 @@ defmodule FixAlchemy.Client do
     text = Map.get(msg, :text)
     session_reject_reason = Map.get(msg, :session_reject_reason)
 
-    Logger.error("Message rejected by server: type=#{ref_msg_type}, seq=#{ref_seq_num}, reason=#{text} (code: #{session_reject_reason})",
-      source: state.process_name)
+    Logger.error(
+      "Message rejected by server: type=#{ref_msg_type}, seq=#{ref_seq_num}, reason=#{text} (code: #{session_reject_reason})",
+      source: state.process_name
+    )
 
     new_state =
       if session_reject_reason == "1" and ref_msg_type do
-        Logger.warning("Message type #{ref_msg_type} not supported by server, will not retry", source: state.process_name)
+        Logger.warning("Message type #{ref_msg_type} not supported by server, will not retry",
+          source: state.process_name
+        )
+
         %{state | rejected_message_types: MapSet.put(state.rejected_message_types, ref_msg_type)}
       else
         state
@@ -460,10 +518,10 @@ defmodule FixAlchemy.Client do
 
     instruments = Map.put(state.instruments, data.sym, data)
 
-    if state.pubsub_module && state.pubsub_topic && data.sym != "" do
+    if state.pubsub_module && data.sym != "" do
       Phoenix.PubSub.broadcast(
         state.pubsub_module,
-        state.pubsub_topic,
+        "instruments:#{state.connection_id}:#{data.sym}",
         {:market_data_update, state.connection_id, data.sym, data}
       )
     end
@@ -483,7 +541,9 @@ defmodule FixAlchemy.Client do
 
     orders =
       if order_id do
-        if is_active_order, do: Map.put(state.orders, order_id, order), else: Map.delete(state.orders, order_id)
+        if is_active_order,
+          do: Map.put(state.orders, order_id, order),
+          else: Map.delete(state.orders, order_id)
       else
         state.orders
       end
@@ -513,10 +573,16 @@ defmodule FixAlchemy.Client do
             cum_qty
           end
 
-        Logger.info("ExecutionReport: symbol=#{symbol}, status=#{ord_status}, type=#{exec_type}, pos_id=#{position_id}, qty=#{cum_qty}, remaining=#{remaining_qty}, side=#{side}", source: state.process_name)
+        Logger.info(
+          "ExecutionReport: symbol=#{symbol}, status=#{ord_status}, type=#{exec_type}, pos_id=#{position_id}, qty=#{cum_qty}, remaining=#{remaining_qty}, side=#{side}",
+          source: state.process_name
+        )
 
         if remaining_qty == "0" do
-          Logger.info("Position closed via ExecutionReport: #{position_id}", source: state.process_name)
+          Logger.info("Position closed via ExecutionReport: #{position_id}",
+            source: state.process_name
+          )
+
           Map.delete(state.positions, position_id)
         else
           pos_side = if side == "1", do: :buy, else: :sell
@@ -532,7 +598,11 @@ defmodule FixAlchemy.Client do
             data: order
           }
 
-          Logger.info("Position updated: #{position_id} #{symbol} #{pos_side} #{remaining_qty} @ #{avg_px}. Total: #{map_size(state.positions) + 1}", source: state.process_name)
+          Logger.info(
+            "Position updated: #{position_id} #{symbol} #{pos_side} #{remaining_qty} @ #{avg_px}. Total: #{map_size(state.positions) + 1}",
+            source: state.process_name
+          )
+
           Map.put(state.positions, position_id, updated_pos)
         end
       else
@@ -542,7 +612,7 @@ defmodule FixAlchemy.Client do
     if state.pubsub_module && state.pubsub_topic && positions != state.positions do
       Phoenix.PubSub.broadcast(
         state.pubsub_module,
-        "position:#{state.connection_id}",
+        "position_raw:#{state.connection_id}",
         {:position_update, positions}
       )
     end
@@ -556,7 +626,11 @@ defmodule FixAlchemy.Client do
     cxl_rej_reason = Map.get(msg, :cxl_rej_reason)
     text = Map.get(msg, :text)
 
-    Logger.warning("OrderCancelReject: order=#{orig_cl_ord_id || cl_ord_id}, reason=#{cxl_rej_reason}, text='#{text}'", source: state.process_name)
+    Logger.warning(
+      "OrderCancelReject: order=#{orig_cl_ord_id || cl_ord_id}, reason=#{cxl_rej_reason}, text='#{text}'",
+      source: state.process_name
+    )
+
     %{state | last_received: System.system_time(:second)}
   end
 
@@ -566,7 +640,11 @@ defmodule FixAlchemy.Client do
     business_reject_reason = Map.get(msg, :business_reject_reason)
     text = Map.get(msg, :text)
 
-    Logger.error("BusinessMessageReject: seq=#{ref_seq_num}, type=#{ref_msg_type}, reason=#{business_reject_reason}, text='#{text}'", source: state.process_name)
+    Logger.error(
+      "BusinessMessageReject: seq=#{ref_seq_num}, type=#{ref_msg_type}, reason=#{business_reject_reason}, text='#{text}'",
+      source: state.process_name
+    )
+
     %{state | last_received: System.system_time(:second)}
   end
 
@@ -574,7 +652,10 @@ defmodule FixAlchemy.Client do
     text = Map.get(msg, :text)
     tot_num_reports = Map.get(msg, :tot_num_reports, "0")
 
-    Logger.debug("RequestForPositionsAck received: #{tot_num_reports} positions, text='#{text}'", source: state.process_name)
+    Logger.debug("RequestForPositionsAck received: #{tot_num_reports} positions, text='#{text}'",
+      source: state.process_name
+    )
+
     %{state | last_received: System.system_time(:second)}
   end
 
@@ -590,59 +671,90 @@ defmodule FixAlchemy.Client do
       |> Enum.map(fn [tag, value] -> {tag, value} end)
 
     symbol = Map.get(msg, :symbol)
-    pos_id = Enum.find_value(fields, fn {"9041", val} -> val; _ -> nil end) ||
-             Enum.find_value(fields, fn {"721", val} -> val; _ -> nil end)
 
-    long_qty = Enum.find_value(fields, fn {"704", val} -> val; _ -> nil end)
-    short_qty = Enum.find_value(fields, fn {"705", val} -> val; _ -> nil end)
+    pos_id =
+      Enum.find_value(fields, fn
+        {"9041", val} -> val
+        _ -> nil
+      end) ||
+        Enum.find_value(fields, fn
+          {"721", val} -> val
+          _ -> nil
+        end)
+
+    long_qty =
+      Enum.find_value(fields, fn
+        {"704", val} -> val
+        _ -> nil
+      end)
+
+    short_qty =
+      Enum.find_value(fields, fn
+        {"705", val} -> val
+        _ -> nil
+      end)
+
     close_cl_ord_id = Map.get(msg, :fxcm_close_cl_ord_id)
     pos_req_type = Map.get(msg, :pos_req_type)
 
     qty = long_qty || short_qty || "0"
     side = if long_qty, do: :buy, else: :sell
 
-    Logger.info("PositionReport: symbol=#{symbol}, pos_id=#{pos_id}, #{side} #{qty}, req_type=#{inspect(pos_req_type)}", source: state.process_name)
+    Logger.info(
+      "PositionReport: symbol=#{symbol}, pos_id=#{pos_id}, #{side} #{qty}, req_type=#{inspect(pos_req_type)}",
+      source: state.process_name
+    )
 
     close_pnl = Map.get(msg, :fxcm_pos_close_pnl)
 
-    positions = cond do
-      !pos_id ->
-        Logger.warning("PositionReport missing pos_id, not storing", source: state.process_name)
-        state.positions
+    positions =
+      cond do
+        !pos_id ->
+          Logger.warning("PositionReport missing pos_id, not storing", source: state.process_name)
+          state.positions
 
-      close_cl_ord_id || close_pnl ->
-        Logger.info("Position closed via PositionReport (close indicators present): #{pos_id}", source: state.process_name)
-        Map.delete(state.positions, pos_id)
+        close_cl_ord_id || close_pnl ->
+          Logger.info("Position closed via PositionReport (close indicators present): #{pos_id}",
+            source: state.process_name
+          )
 
-      pos_req_type == "1" ->
-        Logger.debug("Skipping trade report (not a position snapshot): #{pos_id}", source: state.process_name)
-        state.positions
+          Map.delete(state.positions, pos_id)
 
-      qty == "0" ->
-        Logger.info("Position closed via PositionReport (qty=0): #{pos_id}", source: state.process_name)
-        Map.delete(state.positions, pos_id)
+        pos_req_type == "1" ->
+          Logger.debug("Skipping trade report (not a position snapshot): #{pos_id}",
+            source: state.process_name
+          )
 
-      true ->
-        pos_data = %{
-          symbol: symbol,
-          size: qty,
-          side: side,
-          avg_price: Map.get(msg, :settlement_price) || Map.get(msg, :settl_price),
-          unrealized_pl: Map.get(msg, :settl_curr_amt),
-          position_id: pos_id,
-          order_id: Map.get(msg, :order_id),
-          last_update: DateTime.utc_now(),
-          data: position
-        }
+          state.positions
 
-        Logger.info("Stored position: #{pos_id} #{symbol} #{side} #{qty}. Total: #{map_size(state.positions) + 1}", source: state.process_name)
-        Map.put(state.positions, pos_id, pos_data)
-    end
+        qty == "0" ->
+          Logger.info("Position closed via PositionReport (qty=0): #{pos_id}",
+            source: state.process_name
+          )
+
+          Map.delete(state.positions, pos_id)
+
+        true ->
+          pos_data = %{
+            symbol: symbol,
+            size: qty,
+            side: side,
+            avg_price: Map.get(msg, :settlement_price) || Map.get(msg, :settl_price),
+            unrealized_pl: Map.get(msg, :settl_curr_amt),
+            position_id: pos_id,
+            order_id: Map.get(msg, :order_id),
+            last_update: DateTime.utc_now(),
+            data: position
+          }
+
+          #        Logger.info("Stored position: #{pos_id} #{symbol} #{side} #{qty}. Total: #{map_size(state.positions) + 1}", source: state.process_name)
+          Map.put(state.positions, pos_id, pos_data)
+      end
 
     if state.pubsub_module && state.pubsub_topic && positions != state.positions do
       Phoenix.PubSub.broadcast(
         state.pubsub_module,
-        "position:#{state.connection_id}",
+        "position_raw:#{state.connection_id}",
         {:position_update, positions}
       )
     end
@@ -651,7 +763,11 @@ defmodule FixAlchemy.Client do
   end
 
   defp handle_typed_message(msg_type, msg, state) do
-    Logger.warning("Unhandled message type '#{msg_type}': #{inspect(Map.take(msg, [:msg_type, :symbol, :cl_ord_id, :text]))}", source: state.process_name)
+    Logger.warning(
+      "Unhandled message type '#{msg_type}': #{inspect(Map.take(msg, [:msg_type, :symbol, :cl_ord_id, :text]))}",
+      source: state.process_name
+    )
+
     %{state | last_received: System.system_time(:second)}
   end
 
@@ -664,7 +780,10 @@ defmodule FixAlchemy.Client do
 
   defp send_message(state, msg_type, fields) do
     if MapSet.member?(state.rejected_message_types, msg_type) do
-      Logger.debug("Skipping send of #{msg_type} - message type rejected by server", source: state.process_name)
+      Logger.debug("Skipping send of #{msg_type} - message type rejected by server",
+        source: state.process_name
+      )
+
       :ok
     else
       msg =
@@ -686,8 +805,8 @@ defmodule FixAlchemy.Client do
       checksum = Parser.calculate_checksum(msg)
       full_msg = msg <> "10=#{checksum}" <> <<1>>
 
-      msg_readable = String.replace(full_msg, <<1>>, "|")
-      Logger.debug("Sending #{msg_type}: #{msg_readable}", source: state.process_name)
+      _msg_readable = String.replace(full_msg, <<1>>, "|")
+
       :gen_tcp.send(state.socket, full_msg)
     end
   end
@@ -703,6 +822,37 @@ defmodule FixAlchemy.Client do
       |> Calendar.strftime("%Y%m%d-%H:%M:%S.%f")
 
     ret
+  end
+
+  defp process_pending_subscriptions(state) do
+    if length(state.pending_subscriptions) > 0 do
+      Logger.info("Processing #{length(state.pending_subscriptions)} pending subscriptions",
+        source: state.process_name
+      )
+
+      instruments = state.pending_subscriptions
+      no_symbols = length(instruments)
+      symbols = Enum.map(instruments, &{55, &1})
+
+      send_message(
+        state,
+        "V",
+        [
+          {262, "md_#{no_symbols}"},
+          {263, "1"},
+          {264, "1"},
+          {265, "1"},
+          {267, "2"},
+          {269, "0"},
+          {269, "1"},
+          {146, "#{no_symbols}"}
+        ] ++ symbols
+      )
+
+      %{state | pending_subscriptions: []}
+    else
+      state
+    end
   end
 
   @impl true
@@ -724,6 +874,7 @@ defmodule FixAlchemy.Client do
       {581, "1"},
       {715, today}
     ])
+
     {:noreply, state}
   end
 
@@ -735,10 +886,12 @@ defmodule FixAlchemy.Client do
 
   def handle_cast(:request_orders, state) do
     req_id = "orders_#{System.system_time(:millisecond)}"
+
     send_message(state, "AF", [
       {584, req_id},
       {585, "7"}
     ])
+
     {:noreply, state}
   end
 
@@ -915,17 +1068,19 @@ defmodule FixAlchemy.Client do
       {60, timestamp()}
     ]
 
-    fields = if opts[:position_effect] do
-      fields ++ [{77, opts[:position_effect]}]
-    else
-      fields
-    end
+    fields =
+      if opts[:position_effect] do
+        fields ++ [{77, opts[:position_effect]}]
+      else
+        fields
+      end
 
-    fields = if opts[:fxcm_pos_id] do
-      fields ++ [{9041, opts[:fxcm_pos_id]}]
-    else
-      fields
-    end
+    fields =
+      if opts[:fxcm_pos_id] do
+        fields ++ [{9041, opts[:fxcm_pos_id]}]
+      else
+        fields
+      end
 
     message = {"D", fields}
     send_custom_message(conn, message)
@@ -950,15 +1105,24 @@ defmodule FixAlchemy.Client do
     else
       Logger.debug("Closing position: #{inspect(position)}")
 
-      close_side = case position do
-        %{side: :buy} -> :sell
-        %{side: :sell} -> :buy
-        %{side: :long} -> :sell
-        %{side: :short} -> :buy
-        _ ->
-          Logger.warning("Position #{position_id} has unknown side, defaulting close to sell")
-          :sell
-      end
+      close_side =
+        case position do
+          %{side: :buy} ->
+            :sell
+
+          %{side: :sell} ->
+            :buy
+
+          %{side: :long} ->
+            :sell
+
+          %{side: :short} ->
+            :buy
+
+          _ ->
+            Logger.warning("Position #{position_id} has unknown side, defaulting close to sell")
+            :sell
+        end
 
       symbol = position[:symbol]
 
@@ -966,26 +1130,32 @@ defmodule FixAlchemy.Client do
         Logger.error("Position #{position_id} has no symbol: #{inspect(position)}")
         {:error, :no_symbol}
       else
-        actual_size = if size do
-          size
-        else
-          position_size = position[:size]
-          if is_binary(position_size) do
-            String.to_integer(position_size)
+        actual_size =
+          if size do
+            size
           else
-            position_size
+            position_size = position[:size]
+
+            if is_binary(position_size) do
+              String.to_integer(position_size)
+            else
+              position_size
+            end
           end
-        end
 
         if is_nil(actual_size) do
-          Logger.error("Could not determine position size for #{position_id}: #{inspect(position)}")
+          Logger.error(
+            "Could not determine position size for #{position_id}: #{inspect(position)}"
+          )
+
           {:error, :no_size}
         else
           Logger.info("Closing position #{position_id}: #{symbol} #{close_side} #{actual_size}")
 
-          opts = opts
-          |> Keyword.put(:position_effect, "C")
-          |> Keyword.put(:fxcm_pos_id, position_id)
+          opts =
+            opts
+            |> Keyword.put(:position_effect, "C")
+            |> Keyword.put(:fxcm_pos_id, position_id)
 
           order(conn, symbol, actual_size, close_side, opts)
         end
@@ -1010,11 +1180,12 @@ defmodule FixAlchemy.Client do
   def close_all_for_symbol(conn, symbol, opts \\ []) do
     positions = get_positions_by_symbol(conn, symbol)
 
-    positions = if side = opts[:side] do
-      Enum.filter(positions, &(&1.side == side))
-    else
-      positions
-    end
+    positions =
+      if side = opts[:side] do
+        Enum.filter(positions, &(&1.side == side))
+      else
+        positions
+      end
 
     case positions do
       [] ->
@@ -1027,6 +1198,7 @@ defmodule FixAlchemy.Client do
           size = String.to_integer(pos.size)
           close_position_by_id(conn, pos.position_id, size, opts)
         end)
+
         :ok
     end
   end
@@ -1051,12 +1223,13 @@ defmodule FixAlchemy.Client do
 
       positions ->
         Enum.each(positions, fn pos ->
-          close_side = case pos.side do
-            :buy -> :sell
-            :sell -> :buy
-            :long -> :sell
-            :short -> :buy
-          end
+          close_side =
+            case pos.side do
+              :buy -> :sell
+              :sell -> :buy
+              :long -> :sell
+              :short -> :buy
+            end
 
           order(conn, symbol, size, close_side, Keyword.put(opts, :position_effect, "C"))
         end)
@@ -1152,11 +1325,12 @@ defmodule FixAlchemy.Client do
         {60, timestamp()}
       ]
 
-      fields = if price do
-        fields ++ [{44, "#{price}"}]
-      else
-        fields
-      end
+      fields =
+        if price do
+          fields ++ [{44, "#{price}"}]
+        else
+          fields
+        end
 
       send_custom_message(conn, {"G", fields})
     else
@@ -1173,11 +1347,19 @@ defmodule FixAlchemy.Client do
       FixAlchemy.Client.limit_order(conn, "EUR/USD", 1000, :buy, "1.0850")
       FixAlchemy.Client.limit_order(conn, "GBP/USD", 5000, :sell, "1.2650", time_in_force: "3")
   """
-  @spec limit_order(GenServer.server(), binary(), integer(), atom() | binary(), binary(), keyword()) :: :ok
+  @spec limit_order(
+          GenServer.server(),
+          binary(),
+          integer(),
+          atom() | binary(),
+          binary(),
+          keyword()
+        ) :: :ok
   def limit_order(conn, symbol, size, side, price, opts \\ []) do
-    opts = opts
-    |> Keyword.put(:order_type, "2")
-    |> Keyword.put(:price, price)
+    opts =
+      opts
+      |> Keyword.put(:order_type, "2")
+      |> Keyword.put(:price, price)
 
     fields = [
       {1, opts[:account] || get_account(conn)},
@@ -1191,11 +1373,12 @@ defmodule FixAlchemy.Client do
       {60, timestamp()}
     ]
 
-    fields = if opts[:position_effect] do
-      fields ++ [{77, opts[:position_effect]}]
-    else
-      fields
-    end
+    fields =
+      if opts[:position_effect] do
+        fields ++ [{77, opts[:position_effect]}]
+      else
+        fields
+      end
 
     send_custom_message(conn, {"D", fields})
   end
@@ -1208,7 +1391,14 @@ defmodule FixAlchemy.Client do
       FixAlchemy.Client.stop_order(conn, "EUR/USD", 1000, :buy, "1.0900")
       FixAlchemy.Client.stop_order(conn, "GBP/USD", 5000, :sell, "1.2600")
   """
-  @spec stop_order(GenServer.server(), binary(), integer(), atom() | binary(), binary(), keyword()) :: :ok
+  @spec stop_order(
+          GenServer.server(),
+          binary(),
+          integer(),
+          atom() | binary(),
+          binary(),
+          keyword()
+        ) :: :ok
   def stop_order(conn, symbol, size, side, stop_price, opts \\ []) do
     fields = [
       {1, opts[:account] || get_account(conn)},
@@ -1222,28 +1412,20 @@ defmodule FixAlchemy.Client do
       {99, "#{stop_price}"}
     ]
 
-    fields = if opts[:position_effect] do
-      fields ++ [{77, opts[:position_effect]}]
-    else
-      fields
-    end
+    fields =
+      if opts[:position_effect] do
+        fields ++ [{77, opts[:position_effect]}]
+      else
+        fields
+      end
 
     send_custom_message(conn, {"D", fields})
   end
 
   @doc """
-  Get simplified account summary.
+  Get account summary in platform standard format.
 
   Returns key account metrics from the collateral report.
-
-  ## Examples
-
-      summary = FixAlchemy.Client.get_account_summary(conn)
-      # => %{balance: "10000", equity: "10050", margin_used: "200", margin_available: "9800"}
-  """
-  @spec get_account_summary(GenServer.server()) :: map() | nil
-  @doc """
-  Get account summary in platform standard format.
 
   ## TradingBackend Standard Format
 
@@ -1256,14 +1438,15 @@ defmodule FixAlchemy.Client do
     - currency: String (account currency)
     - unrealized_pnl: Float (unrealized P&L, 0 if not available)
   """
+  @spec get_account_summary(GenServer.server()) :: map() | nil
   def get_account_summary(conn) do
     require Logger
     collateral = get_collateral(conn)
 
     cond do
       collateral ->
-        Logger.debug("Collateral map keys: #{inspect(Map.keys(collateral))}")
-        Logger.debug("Full collateral data: #{inspect(collateral)}")
+        #        Logger.debug("Collateral map keys: #{inspect(Map.keys(collateral))}")
+        #        Logger.debug("Full collateral data: #{inspect(collateral)}")
 
         balance = parse_collateral_float(Map.get(collateral, :end_cash))
         margin_used = parse_collateral_float(Map.get(collateral, :margin_used))
@@ -1280,6 +1463,7 @@ defmodule FixAlchemy.Client do
 
       true ->
         account = get_account(conn)
+
         if account && account != "" do
           %{
             account_id: account,
@@ -1297,12 +1481,14 @@ defmodule FixAlchemy.Client do
   end
 
   defp parse_collateral_float(nil), do: 0.0
+
   defp parse_collateral_float(value) when is_binary(value) do
     case Float.parse(value) do
       {float, _} -> float
       :error -> 0.0
     end
   end
+
   defp parse_collateral_float(value) when is_number(value), do: value
 
   @doc """

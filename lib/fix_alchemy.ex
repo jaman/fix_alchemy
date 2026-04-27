@@ -77,7 +77,9 @@ defmodule FixAlchemy do
       FixAlchemy.subscribe_market_data(client, ["EUR/USD", "GBP/USD"])
   """
   @spec subscribe_market_data(GenServer.server(), binary() | [binary()]) :: :ok
-  defdelegate subscribe_market_data(conn, instruments), to: Client
+  def subscribe_market_data(conn, instruments) do
+    Client.subscribe_market_data(conn, instruments, nil, nil)
+  end
 
   @doc """
   Unsubscribe from market data for one or more instruments.

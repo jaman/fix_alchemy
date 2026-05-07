@@ -222,6 +222,40 @@ defmodule FixAlchemy.Parser do
   end
 
   @doc """
+  Extract just the MsgType (tag 35) from a raw FIX message via binary scan.
+
+  Avoids full field decoding — intended for fast routing decisions.
+  Returns the msg_type string or nil if not found.
+
+  ## Examples
+
+      iex> FixAlchemy.Parser.extract_msg_type("8=FIX.4.4" <> <<1>> <> "9=5" <> <<1>> <> "35=A" <> <<1>> <> "10=000" <> <<1>>)
+      "A"
+  """
+  @spec extract_msg_type(binary()) :: binary() | nil
+  def extract_msg_type(message) do
+    pattern = <<@soh, "35=">>
+
+    case :binary.match(message, pattern) do
+      {pos, 4} ->
+        start = pos + 4
+        <<_pre::binary-size(start), rest::binary>> = message
+
+        case :binary.match(rest, @soh) do
+          {end_pos, 1} ->
+            <<msg_type::binary-size(end_pos), _::binary>> = rest
+            msg_type
+
+          :nomatch ->
+            nil
+        end
+
+      :nomatch ->
+        nil
+    end
+  end
+
+  @doc """
   Convert a raw FIX message to a structured map using generated parsers.
 
   Uses generated modules from the spec for:

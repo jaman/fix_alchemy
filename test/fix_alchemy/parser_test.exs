@@ -5,9 +5,9 @@ defmodule FixAlchemy.ParserTest do
   @spec_file Path.join([__DIR__, "..", "..", "..", "FIXFXCM10.xml"])
 
   setup do
-    spec_hash = Parser.init(spec_file: @spec_file)
-    on_exit(fn -> Parser.cleanup(spec_hash) end)
-    {:ok, spec_hash: spec_hash}
+    {spec_name, _modules} = Parser.init(spec_file: @spec_file)
+    on_exit(fn -> Parser.cleanup() end)
+    {:ok, spec_name: spec_name}
   end
 
   # Helper to build valid FIX message with correct body length
@@ -18,7 +18,7 @@ defmodule FixAlchemy.ParserTest do
       |> Enum.join(<<1>>)
 
     body = body <> <<1>>
-    body_length = String.length(body)
+    body_length = byte_size(body)
 
     full_msg = "8=FIX.4.4#{<<1>>}9=#{body_length}#{<<1>>}#{body}"
     checksum = Parser.calculate_checksum(full_msg)
@@ -115,30 +115,64 @@ defmodule FixAlchemy.ParserTest do
   end
 
   describe "process_message/2" do
-    test "converts FIX message to structured map", %{spec_hash: spec_hash} do
+    test "converts FIX message to structured map", %{spec_name: spec_name} do
       msg = "8=FIX.4.4#{<<1>>}35=A#{<<1>>}49=SENDER#{<<1>>}56=TARGET#{<<1>>}10=000"
-      processed = Parser.process_message(msg, spec_hash)
+      processed = Parser.process_message(msg, spec_name)
 
       assert processed.begin_string == "FIX.4.4"
       assert processed.msg_type == "A"
-      assert processed.message_type == :logon
       assert processed.sender_comp_id == "SENDER"
       assert processed.target_comp_id == "TARGET"
     end
 
-    test "handles unknown message types", %{spec_hash: spec_hash} do
+    test "handles unknown message types", %{spec_name: spec_name} do
       msg = "8=FIX.4.4#{<<1>>}35=ZZ#{<<1>>}49=SENDER#{<<1>>}10=000"
-      processed = Parser.process_message(msg, spec_hash)
+      processed = Parser.process_message(msg, spec_name)
 
-      assert processed.message_type == :message_type_ZZ
+      assert processed.msg_type == "ZZ"
     end
 
-    test "handles unknown field tags", %{spec_hash: spec_hash} do
+    test "handles unknown field tags", %{spec_name: spec_name} do
       msg = "8=FIX.4.4#{<<1>>}9999=custom#{<<1>>}10=000"
-      processed = Parser.process_message(msg, spec_hash)
+      processed = Parser.process_message(msg, spec_name)
 
       assert Map.has_key?(processed, :field_9999)
       assert processed.field_9999 == "custom"
+    end
+  end
+
+  describe "process_message/2 group parsing" do
+    test "parses repeating groups in market data message", %{spec_name: spec_name} do
+      raw =
+        "8=FIX.4.4|9=301|35=X|34=9|49=FXCM|268=2|279=1|269=0|55=EUR/USD|270=1.08280|279=1|269=1|55=EUR/USD|270=1.08283|10=232|"
+        |> String.replace("|", <<1>>)
+
+      result = Parser.process_message(raw, spec_name)
+
+      assert is_list(result.no_md_entries)
+      assert length(result.no_md_entries) == 2
+
+      [bid_entry, ask_entry] = result.no_md_entries
+      assert bid_entry.md_entry_type == "0"
+      assert bid_entry.md_entry_px == "1.08280"
+      assert ask_entry.md_entry_type == "1"
+      assert ask_entry.md_entry_px == "1.08283"
+    end
+  end
+
+  describe "extract_msg_type/1" do
+    test "extracts msg_type from raw FIX message" do
+      msg = build_fix_message("A", [{"49", "SENDER"}, {"56", "TARGET"}])
+      assert Parser.extract_msg_type(msg) == "A"
+    end
+
+    test "extracts multi-char msg_type" do
+      msg = build_fix_message("BE", [{"553", "user"}, {"554", "pass"}])
+      assert Parser.extract_msg_type(msg) == "BE"
+    end
+
+    test "returns nil for message without tag 35" do
+      assert Parser.extract_msg_type("8=FIX.4.4#{<<1>>}9=0#{<<1>>}10=000#{<<1>>}") == nil
     end
   end
 

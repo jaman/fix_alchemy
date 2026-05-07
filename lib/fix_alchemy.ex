@@ -143,7 +143,7 @@ defmodule FixAlchemy do
 
       FixAlchemy.close_position_by_id(conn, "74615492", 1000)
   """
-  @spec close_position_by_id(GenServer.server(), binary(), integer(), keyword()) :: :ok
+  @spec close_position_by_id(GenServer.server(), binary(), integer() | nil, keyword()) :: :ok | {:error, term()}
   defdelegate close_position_by_id(conn, position_id, size, opts \\ []), to: Client
 
   @doc """

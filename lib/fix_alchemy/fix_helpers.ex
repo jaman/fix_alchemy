@@ -6,23 +6,24 @@ defmodule FixAlchemy.FixHelpers do
   """
 
   defmacro __using__(opts) do
-    spec_path = Keyword.get(opts, :spec_path, default_spec_path())
+    spec_path = Keyword.get(opts, :spec_path)
 
     quote do
       require FixAlchemy.FixHelpers
       import FixAlchemy.FixHelpers
 
-      @fix_spec_path unquote(spec_path)
-      @fix_fields FixAlchemy.SpecLoader.load_spec(@fix_spec_path)
+      @fix_spec_path unquote(spec_path) || Application.compile_env(:fix_alchemy, :spec_file)
 
-      def __fix_field__(name) when is_atom(name) do
-        Map.get(@fix_fields, name)
+      if @fix_spec_path do
+        @fix_fields FixAlchemy.SpecLoader.load_spec(@fix_spec_path)
+
+        def __fix_field__(name) when is_atom(name) do
+          Map.get(@fix_fields, name)
+        end
+      else
+        def __fix_field__(_name), do: nil
       end
     end
-  end
-
-  defp default_spec_path do
-    Path.join([File.cwd!(), "..", "FIXFXCM10.xml"]) |> Path.expand()
   end
 
   @doc """

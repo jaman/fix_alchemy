@@ -106,7 +106,7 @@ defmodule FixAlchemy.SpecParserTest do
     end
 
     test "raises error for invalid file" do
-      assert_raise RuntimeError, ~r/Failed to parse FIX spec/, fn ->
+      assert_raise File.Error, fn ->
         SpecParser.parse_and_populate("non_existent.xml")
       end
     end

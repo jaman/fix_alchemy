@@ -51,7 +51,6 @@ defmodule FixAlchemy.PositionTracker do
       realized_pnl: 0.0
     }
 
-    #    Logger.info("PositionTracker started for connection: #{connection_id}")
     {:ok, state}
   end
 
@@ -59,7 +58,6 @@ defmodule FixAlchemy.PositionTracker do
 
   @impl true
   def handle_info({:position_update, positions}, state) do
-    #    Logger.debug("PositionTracker received positions: #{inspect(Map.keys(positions))} positions")
     positions_map = normalize_positions(positions)
 
     Logger.debug(
@@ -145,16 +143,12 @@ defmodule FixAlchemy.PositionTracker do
       ask: parse_float(Map.get(data, :ask))
     }
 
-    #    Logger.debug("PositionTracker received market data for #{symbol}: bid=#{price_data.bid}, ask=#{price_data.ask}")
-
     new_current_prices = Map.put(state.current_prices, symbol, price_data)
 
     positions_with_pnl =
       calculate_all_pnl(state.positions, new_current_prices, state.base_currency)
 
     new_state = %{state | positions: positions_with_pnl, current_prices: new_current_prices}
-
-    _total_pnl = positions_with_pnl |> Map.values() |> Enum.map(& &1.unrealized_pnl) |> Enum.sum()
 
     broadcast_positions(new_state)
     broadcast_account_update(new_state)

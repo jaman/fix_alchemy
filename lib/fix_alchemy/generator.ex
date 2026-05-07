@@ -60,11 +60,9 @@ defmodule FixAlchemy.Generator do
 
     case check_cache(cache_key) do
       {:cached, modules} ->
-        #        Logger.debug("Using cached generated modules for #{Path.basename(spec_file)}")
         {:ok, modules}
 
       :generate ->
-        #        Logger.info("Generating modules from #{Path.basename(spec_file)}")
         do_generate(abs_path, cache_key)
     end
   end
@@ -184,55 +182,145 @@ defmodule FixAlchemy.Generator do
   end
 
   defp generate_groups_module(module_name, spec_data) do
-    all_groups = extract_all_groups(spec_data)
+    all_group_specs = collect_all_group_specs(spec_data)
 
     group_parsers =
-      all_groups
-      |> Enum.uniq()
-      |> Enum.sort()
-      |> Enum.map(fn group_name ->
-        func_name = group_name |> Macro.underscore()
-        "  def parse_#{func_name}(_fields), do: []"
+      all_group_specs
+      |> Enum.sort_by(fn {name, _} -> name end)
+      |> Enum.map(fn {group_name, group_structure} ->
+        generate_group_parser(group_name, group_structure, spec_data)
       end)
-      |> Enum.join("\n")
+      |> Enum.join("\n\n")
 
     """
     defmodule #{inspect(module_name)} do
       @moduledoc \"\"\"
       Generated repeating group parsers from FIX specification.
-      All parsers currently return empty lists.
       \"\"\"
+
+      alias FixAlchemy.GroupParser
 
     #{group_parsers}
     end
     """
   end
 
-  defp extract_all_groups(spec_data) do
+  defp collect_all_group_specs(spec_data) do
     component_groups =
       spec_data.components
       |> Enum.flat_map(fn {_name, structure} ->
-        extract_groups_from_structure(structure)
+        extract_group_specs(structure, spec_data)
       end)
 
     message_groups =
       spec_data.message_types
       |> Enum.flat_map(fn {_code, %{structure: structure}} ->
-        extract_groups_from_structure(structure)
+        extract_group_specs(structure, spec_data)
       end)
 
-    (component_groups ++ message_groups) |> Enum.uniq()
+    (component_groups ++ message_groups)
+    |> Enum.uniq_by(fn {name, _} -> name end)
   end
 
-  defp extract_groups_from_structure(structure) do
+  defp extract_group_specs(structure, spec_data) do
     structure
     |> Enum.flat_map(fn
       {:group, group_name, _required, nested_structure} ->
-        [group_name | extract_groups_from_structure(nested_structure)]
+        expanded = expand_components(nested_structure, spec_data)
+        [{group_name, expanded} | extract_group_specs(nested_structure, spec_data)]
 
       _ ->
         []
     end)
+  end
+
+  defp generate_group_parser(group_name, group_structure, spec_data) do
+    func_name = Macro.underscore(group_name)
+    expanded = expand_components(group_structure, spec_data)
+
+    {delimiter, field_atoms, nested_specs} = analyze_group_structure(expanded, spec_data)
+
+    fields_set = inspect_atom_set(field_atoms)
+    nested_code = inspect_nested_specs(nested_specs)
+
+    """
+      def parse_#{func_name}(fields) do
+        spec = %{
+          delimiter: :#{delimiter},
+          fields: MapSet.new(#{fields_set}),
+          nested: #{nested_code}
+        }
+
+        GroupParser.parse(fields, spec)
+      end
+    """
+  end
+
+  defp analyze_group_structure(expanded_structure, spec_data) do
+    flat_fields =
+      expanded_structure
+      |> Enum.flat_map(fn
+        {:field, name, _} -> [field_atom(name)]
+        {:group, name, _, _} -> [field_atom(name)]
+        _ -> []
+      end)
+
+    delimiter =
+      case expanded_structure do
+        [{:field, name, _} | _] -> field_atom(name)
+        [{:group, name, _, _} | _] -> field_atom(name)
+        _ -> :unknown
+      end
+
+    nested_specs =
+      expanded_structure
+      |> Enum.flat_map(fn
+        {:group, name, _, nested_structure} ->
+          nested_expanded = expand_components(nested_structure, spec_data)
+          {nested_delim, nested_fields, deep_nested} = analyze_group_structure(nested_expanded, spec_data)
+          [{field_atom(name), nested_delim, nested_fields, deep_nested}]
+        _ ->
+          []
+      end)
+
+    all_nested_field_atoms =
+      nested_specs
+      |> Enum.flat_map(fn {_count, _delim, fields, _deep} -> fields end)
+
+    all_fields = (flat_fields ++ all_nested_field_atoms) |> Enum.uniq()
+
+    {delimiter, all_fields, nested_specs}
+  end
+
+  defp generate_inline_group_spec(group_structure, spec_data) do
+    {delimiter, field_atoms, nested_specs} = analyze_group_structure(group_structure, spec_data)
+    fields_set = inspect_atom_set(field_atoms)
+    nested_code = inspect_nested_specs(nested_specs)
+
+    "%{delimiter: #{inspect(delimiter)}, fields: MapSet.new(#{fields_set}), nested: #{nested_code}}"
+  end
+
+  defp field_atom(name), do: name |> Macro.underscore() |> String.to_atom()
+
+  defp inspect_atom_set(atoms) do
+    inner = atoms |> Enum.map(&inspect/1) |> Enum.join(", ")
+    "[#{inner}]"
+  end
+
+  defp inspect_nested_specs([]), do: "[]"
+
+  defp inspect_nested_specs(specs) do
+    inner =
+      specs
+      |> Enum.map(fn {count_field, delimiter, field_atoms, deep_nested} ->
+        fields_set = inspect_atom_set(field_atoms)
+        nested_code = inspect_nested_specs(deep_nested)
+
+        "{#{inspect(count_field)}, %{delimiter: #{inspect(delimiter)}, fields: MapSet.new(#{fields_set}), nested: #{nested_code}}}"
+      end)
+      |> Enum.join(", ")
+
+    "[#{inner}]"
   end
 
   defp generate_messages_module(module_name, groups_module, spec_data) do
@@ -263,8 +351,6 @@ defmodule FixAlchemy.Generator do
       @moduledoc \"\"\"
       Generated message parsers from FIX specification.
       \"\"\"
-
-      alias #{inspect(groups_module)}
 
     #{parse_dispatchers}
       def parse(_msg_type, _fields), do: {:error, :unknown_message_type}
@@ -323,11 +409,12 @@ defmodule FixAlchemy.Generator do
           {:group, _, _, _} -> true
           _ -> false
         end)
-        |> Enum.map(fn {:group, group_name, _required, _structure} ->
+        |> Enum.map(fn {:group, group_name, _required, group_structure} ->
           group_atom = group_name |> Macro.underscore() |> String.to_atom()
+          spec_code = generate_inline_group_spec(group_structure, spec_data)
 
           {group_atom,
-           "      #{group_atom}: Groups.parse_#{Macro.underscore(group_name)}(fields)"}
+           "      #{group_atom}: FixAlchemy.GroupParser.parse(fields, #{spec_code})"}
         end)
         |> Enum.uniq_by(fn {group_atom, _} -> group_atom end)
         |> Enum.map(fn {_, extraction} -> extraction end)

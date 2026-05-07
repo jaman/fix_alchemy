@@ -30,8 +30,7 @@ defmodule FixAlchemy.Client do
 
   alias FixAlchemy.Parser
 
-  use FixAlchemy.FixHelpers,
-    spec_path: Path.join([File.cwd!(), "..", "FIXFXCM10.xml"]) |> Path.expand()
+  use FixAlchemy.FixHelpers
 
   @enforce_keys [:host, :port, :username, :sender_comp_id]
   defstruct [
@@ -118,10 +117,12 @@ defmodule FixAlchemy.Client do
     host = Keyword.get(opts, :host) |> to_charlist()
     port = Keyword.get(opts, :port)
 
-    {:ok, seq_agent} = Agent.start_link(fn -> 1 end)
-    seq_fn = fn -> Agent.get_and_update(seq_agent, fn i -> {i, i + 1} end) end
+    seq_counter = :atomics.new(1, signed: false)
+    :atomics.put(seq_counter, 1, 1)
+    seq_fn = fn ->
+      :atomics.add_get(seq_counter, 1, 1) - 1
+    end
 
-    # Remove non-struct keys before building struct
     struct_opts = Keyword.drop(opts, [:spec_file])
 
     case :gen_tcp.connect(host, port, [:binary, active: :once]) do
@@ -181,6 +182,7 @@ defmodule FixAlchemy.Client do
     {:noreply, state}
   end
 
+  @impl true
   def handle_info(:login, %{user_on_login: true} = state) do
     Logger.info("Logging in with credentials", source: state.process_name)
 
@@ -195,74 +197,15 @@ defmodule FixAlchemy.Client do
     {:noreply, state}
   end
 
-  def handle_info({:subscribe_market_data, instruments, pubsub_module, pubsub_topic}, state) do
-    new_state = %{state | pubsub_module: pubsub_module, pubsub_topic: pubsub_topic}
-
-    if state.logged_in do
-      no_symbols = length(instruments)
-      symbols = Enum.map(instruments, &{55, &1})
-
-      send_message(
-        state,
-        "V",
-        [
-          {262, "md_#{no_symbols}"},
-          {263, "1"},
-          {264, "1"},
-          {265, "1"},
-          {267, "2"},
-          {269, "0"},
-          {269, "1"},
-          {146, "#{no_symbols}"}
-        ] ++ symbols
-      )
-
-      {:noreply, new_state}
-    else
-      Logger.warning("Cannot subscribe to market data - not logged in yet, adding to pending list",
-        source: state.process_name
-      )
-
-      pending = new_state.pending_subscriptions ++ instruments
-      {:noreply, %{new_state | pending_subscriptions: pending}}
-    end
-  end
-
-  def handle_info({:unsubscribe_market_data, instruments}, state) do
-    Enum.each(instruments, fn instrument ->
-      send_message(state, "V", [
-        {262, "md_#{instrument}"},
-        {263, "2"},
-        {264, "1"},
-        {265, "1"},
-        {267, "2"},
-        {269, "0"},
-        {269, "1"},
-        {146, "1"},
-        {55, instrument}
-      ])
-    end)
-
-    {:noreply, state}
-  end
-
+  @impl true
   def handle_info({:tcp, socket, msg}, state) do
     raw_data = state.buffer <> msg
     {buff, messages} = Parser.parse(raw_data)
 
-    #    if messages != [] do
-    #      Logger.debug("Parsed #{length(messages)} message(s) from buffer", source: state.process_name)
-    #    end
-
     state =
-      messages
-      |> Enum.reduce(state, fn msg, state ->
-        parsed = Parser.process_message(msg, state.spec_name)
-        _msg_type = Map.get(parsed, :msg_type, "?")
-
-        _msg_readable = String.replace(msg, <<1>>, "|")
-
-        handle_message(parsed, state)
+      Enum.reduce(messages, state, fn raw_msg, state ->
+        msg_type = Parser.extract_msg_type(raw_msg)
+        handle_typed_message(msg_type, raw_msg, state)
       end)
 
     state = %{state | buffer: buff}
@@ -270,16 +213,19 @@ defmodule FixAlchemy.Client do
     {:noreply, state}
   end
 
+  @impl true
   def handle_info({:tcp_closed, _socket}, state) do
     Logger.error("Connection closed", source: state.process_name)
-    {:noreply, state}
+    {:stop, :tcp_closed, %{state | socket: nil}}
   end
 
+  @impl true
   def handle_info({:tcp_error, _socket, reason}, state) do
     Logger.error("TCP error: #{inspect(reason)}", source: state.process_name)
-    {:noreply, state}
+    {:stop, {:tcp_error, reason}, %{state | socket: nil}}
   end
 
+  @impl true
   def handle_info(:heartbeat, state) do
     current_time = System.system_time(:second)
 
@@ -290,27 +236,27 @@ defmodule FixAlchemy.Client do
     {:noreply, state}
   end
 
+  @impl true
   def handle_info(:logout, state) do
     send_message(state, "5", [])
     :gen_tcp.close(state.socket)
     {:stop, :normal, state}
   end
 
+  @impl true
   def handle_info(:refresh_positions, state) do
     GenServer.cast(self(), :request_positions)
     {:noreply, state}
   end
 
+  @impl true
   def handle_info(_info, state) do
     {:noreply, state}
   end
 
-  defp handle_message(msg, state) when is_map(msg) do
-    msg_type = Map.get(msg, :msg_type)
-    handle_typed_message(msg_type, msg, state)
-  end
+  defp decode(raw_msg, state), do: Parser.process_message(raw_msg, state.spec_name)
 
-  defp handle_typed_message("A", _msg, %{user_on_login: false} = state) do
+  defp handle_typed_message("A", _raw_msg, %{user_on_login: false} = state) do
     Logger.info("Logon accepted, sending UserRequest", source: state.process_name)
 
     send_message(state, "BE", [
@@ -323,74 +269,18 @@ defmodule FixAlchemy.Client do
     %{state | last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("A", _msg, %{user_on_login: true} = state) do
-    cond do
-      MapSet.member?(state.rejected_message_types, "BB") ->
-        Logger.info("Logon accepted, CollateralReport unsupported - marking as logged in",
-          source: state.process_name
-        )
-
-        state
-        |> Map.put(:logged_in, true)
-        |> Map.put(:last_received, System.system_time(:second))
-        |> process_pending_subscriptions()
-
-      state.account && state.account != "" ->
-        Logger.info("Logon accepted, using configured account: #{state.account}",
-          source: state.process_name
-        )
-
-        state
-        |> Map.put(:logged_in, true)
-        |> Map.put(:last_received, System.system_time(:second))
-        |> process_pending_subscriptions()
-
-      true ->
-        Logger.info("Logon accepted, requesting collateral report", source: state.process_name)
-        send_message(state, "BB", [{263, "1"}, {909, "3"}])
-        %{state | last_received: System.system_time(:second)}
-    end
+  defp handle_typed_message("A", _raw_msg, %{user_on_login: true} = state) do
+    complete_login("Logon accepted", state)
   end
 
-  defp handle_typed_message("BF", _msg, state) do
-    cond do
-      MapSet.member?(state.rejected_message_types, "BB") ->
-        Logger.info(
-          "User request acknowledged, CollateralReport unsupported - marking as logged in",
-          source: state.process_name
-        )
-
-        state
-        |> Map.put(:logged_in, true)
-        |> Map.put(:last_received, System.system_time(:second))
-        |> process_pending_subscriptions()
-
-      state.account && state.account != "" ->
-        Logger.info("User request acknowledged, using configured account: #{state.account}",
-          source: state.process_name
-        )
-
-        state
-        |> Map.put(:logged_in, true)
-        |> Map.put(:last_received, System.system_time(:second))
-        |> process_pending_subscriptions()
-
-      true ->
-        Logger.info("User request acknowledged, requesting collateral report",
-          source: state.process_name
-        )
-
-        send_message(state, "BB", [{263, "1"}, {909, "3"}])
-        %{state | last_received: System.system_time(:second)}
-    end
+  defp handle_typed_message("BF", _raw_msg, state) do
+    complete_login("User request acknowledged", state)
   end
 
-  defp handle_typed_message("BG", msg, state) do
+  defp handle_typed_message("BG", raw_msg, state) do
     Logger.info("Collateral report received - fully logged in", source: state.process_name)
+    msg = decode(raw_msg, state)
     collateral = Map.delete(msg, :raw)
-
-    #    Logger.debug("BG message keys: #{inspect(Map.keys(collateral))}")
-    #    Logger.debug("BG collateral data: #{inspect(collateral)}")
 
     Logger.info("Requesting positions and orders", source: state.process_name)
 
@@ -421,16 +311,12 @@ defmodule FixAlchemy.Client do
     |> process_pending_subscriptions()
   end
 
-  defp handle_typed_message("BA", msg, state) do
+  defp handle_typed_message("BA", raw_msg, state) do
     Logger.info("CollateralReport (BA) received", source: state.process_name)
-    #    Logger.debug("BA message keys: #{inspect(Map.keys(msg))}")
-    #    Logger.debug("BA message data: #{inspect(msg)}")
+    msg = decode(raw_msg, state)
 
     account = Map.get(msg, :account)
-    Logger.debug("Extracted account from BA: #{inspect(account)}")
-
     collateral = Map.delete(msg, :raw)
-    Logger.debug("Storing collateral from BA message")
 
     %{
       state
@@ -440,7 +326,9 @@ defmodule FixAlchemy.Client do
     }
   end
 
-  defp handle_typed_message("y", msg, state) do
+  defp handle_typed_message("y", raw_msg, state) do
+    msg = decode(raw_msg, state)
+
     instruments =
       extract_instruments_from_msg(msg)
       |> Enum.into(%{}, fn {k, _v} -> {k, %{}} end)
@@ -448,21 +336,22 @@ defmodule FixAlchemy.Client do
     %{state | instruments: instruments, last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("h", msg, state) do
-    Logger.debug("Trading session status: #{inspect(msg)}", source: state.process_name)
+  defp handle_typed_message("h", _raw_msg, state) do
+    Logger.debug("Trading session status received", source: state.process_name)
     %{state | last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("W", _msg, state) do
+  defp handle_typed_message("W", _raw_msg, state) do
     %{state | last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message(hb, _msg, state) when hb in ["0", "1"] do
+  defp handle_typed_message(hb, _raw_msg, state) when hb in ["0", "1"] do
     send_heartbeat(state)
     %{state | last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("3", msg, state) do
+  defp handle_typed_message("3", raw_msg, state) do
+    msg = decode(raw_msg, state)
     ref_msg_type = Map.get(msg, :ref_msg_type)
     ref_seq_num = Map.get(msg, :ref_seq_num)
     text = Map.get(msg, :text)
@@ -487,49 +376,33 @@ defmodule FixAlchemy.Client do
     %{new_state | last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("X", message, state) do
-    raw = Map.get(message, :raw)
-
-    fields =
-      raw
-      |> String.split(<<1>>)
-      |> Enum.map(&String.split(&1, "=", parts: 2))
-      |> Enum.filter(&match?([_, _], &1))
-      |> Enum.map(fn [tag, value] -> {tag, value} end)
-
-    data = %{
-      sym: Map.get(message, :symbol, ""),
-      date: Map.get(message, :md_entry_date, ""),
-      time: Map.get(message, :md_entry_time, ""),
-      bid: "",
-      ask: ""
-    }
+  defp handle_typed_message("X", raw_msg, state) do
+    fields = split_raw_fields(raw_msg)
 
     data =
-      fields
-      |> Enum.reduce({data, nil}, fn
+      Enum.reduce(fields, {%{sym: "", date: "", time: "", bid: "", ask: ""}, nil}, fn
+        {"55", symbol}, {acc, ctx} -> {%{acc | sym: symbol}, ctx}
+        {"272", date}, {acc, ctx} -> {%{acc | date: date}, ctx}
+        {"273", time}, {acc, ctx} -> {%{acc | time: time}, ctx}
         {"269", "0"}, {acc, _} -> {acc, :bid}
         {"269", "1"}, {acc, _} -> {acc, :ask}
         {"270", price}, {acc, :bid} -> {%{acc | bid: price}, nil}
         {"270", price}, {acc, :ask} -> {%{acc | ask: price}, nil}
-        _, state -> state
+        _, acc_ctx -> acc_ctx
       end)
       |> elem(0)
 
     instruments = Map.put(state.instruments, data.sym, data)
 
-    if state.pubsub_module && data.sym != "" do
-      Phoenix.PubSub.broadcast(
-        state.pubsub_module,
-        "instruments:#{state.connection_id}:#{data.sym}",
-        {:market_data_update, state.connection_id, data.sym, data}
-      )
-    end
+    maybe_broadcast(state.pubsub_module, "instruments:#{state.connection_id}:#{data.sym}",
+      {:market_data_update, state.connection_id, data.sym, data}
+    )
 
     %{state | instruments: instruments, last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("8", msg, state) do
+  defp handle_typed_message("8", raw_msg, state) do
+    msg = decode(raw_msg, state)
     order = Map.delete(msg, :raw)
     order_id = Map.get(msg, :cl_ord_id) || Map.get(msg, :order_id)
     ord_status = Map.get(msg, :ord_status)
@@ -609,10 +482,8 @@ defmodule FixAlchemy.Client do
         state.positions
       end
 
-    if state.pubsub_module && state.pubsub_topic && positions != state.positions do
-      Phoenix.PubSub.broadcast(
-        state.pubsub_module,
-        "position_raw:#{state.connection_id}",
+    if positions != state.positions do
+      maybe_broadcast(state.pubsub_module, "position_raw:#{state.connection_id}",
         {:position_update, positions}
       )
     end
@@ -620,7 +491,8 @@ defmodule FixAlchemy.Client do
     %{state | orders: orders, positions: positions, last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("9", msg, state) do
+  defp handle_typed_message("9", raw_msg, state) do
+    msg = decode(raw_msg, state)
     cl_ord_id = Map.get(msg, :cl_ord_id)
     orig_cl_ord_id = Map.get(msg, :orig_cl_ord_id)
     cxl_rej_reason = Map.get(msg, :cxl_rej_reason)
@@ -634,7 +506,8 @@ defmodule FixAlchemy.Client do
     %{state | last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("j", msg, state) do
+  defp handle_typed_message("j", raw_msg, state) do
+    msg = decode(raw_msg, state)
     ref_seq_num = Map.get(msg, :ref_seq_num)
     ref_msg_type = Map.get(msg, :ref_msg_type)
     business_reject_reason = Map.get(msg, :business_reject_reason)
@@ -648,7 +521,8 @@ defmodule FixAlchemy.Client do
     %{state | last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("AO", msg, state) do
+  defp handle_typed_message("AO", raw_msg, state) do
+    msg = decode(raw_msg, state)
     text = Map.get(msg, :text)
     tot_num_reports = Map.get(msg, :tot_num_reports, "0")
 
@@ -659,41 +533,17 @@ defmodule FixAlchemy.Client do
     %{state | last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message("AP", msg, state) do
+  defp handle_typed_message("AP", raw_msg, state) do
+    fields = split_raw_fields(raw_msg)
+    field_map = Map.new(fields)
+
+    symbol = Map.get(field_map, "55")
+    pos_id = Map.get(field_map, "9041") || Map.get(field_map, "721")
+    long_qty = Map.get(field_map, "704")
+    short_qty = Map.get(field_map, "705")
+
+    msg = decode(raw_msg, state)
     position = Map.delete(msg, :raw)
-    raw = Map.get(msg, :raw)
-
-    fields =
-      raw
-      |> String.split(<<1>>)
-      |> Enum.map(&String.split(&1, "=", parts: 2))
-      |> Enum.filter(&match?([_, _], &1))
-      |> Enum.map(fn [tag, value] -> {tag, value} end)
-
-    symbol = Map.get(msg, :symbol)
-
-    pos_id =
-      Enum.find_value(fields, fn
-        {"9041", val} -> val
-        _ -> nil
-      end) ||
-        Enum.find_value(fields, fn
-          {"721", val} -> val
-          _ -> nil
-        end)
-
-    long_qty =
-      Enum.find_value(fields, fn
-        {"704", val} -> val
-        _ -> nil
-      end)
-
-    short_qty =
-      Enum.find_value(fields, fn
-        {"705", val} -> val
-        _ -> nil
-      end)
-
     close_cl_ord_id = Map.get(msg, :fxcm_close_cl_ord_id)
     pos_req_type = Map.get(msg, :pos_req_type)
 
@@ -747,14 +597,11 @@ defmodule FixAlchemy.Client do
             data: position
           }
 
-          #        Logger.info("Stored position: #{pos_id} #{symbol} #{side} #{qty}. Total: #{map_size(state.positions) + 1}", source: state.process_name)
           Map.put(state.positions, pos_id, pos_data)
       end
 
-    if state.pubsub_module && state.pubsub_topic && positions != state.positions do
-      Phoenix.PubSub.broadcast(
-        state.pubsub_module,
-        "position_raw:#{state.connection_id}",
+    if positions != state.positions do
+      maybe_broadcast(state.pubsub_module, "position_raw:#{state.connection_id}",
         {:position_update, positions}
       )
     end
@@ -762,13 +609,50 @@ defmodule FixAlchemy.Client do
     %{state | positions: positions, last_received: System.system_time(:second)}
   end
 
-  defp handle_typed_message(msg_type, msg, state) do
-    Logger.warning(
-      "Unhandled message type '#{msg_type}': #{inspect(Map.take(msg, [:msg_type, :symbol, :cl_ord_id, :text]))}",
-      source: state.process_name
-    )
-
+  defp handle_typed_message(msg_type, _raw_msg, state) do
+    Logger.warning("Unhandled message type '#{msg_type}'", source: state.process_name)
     %{state | last_received: System.system_time(:second)}
+  end
+
+  defp complete_login(log_prefix, state) do
+    cond do
+      MapSet.member?(state.rejected_message_types, "BB") ->
+        Logger.info("#{log_prefix}, CollateralReport unsupported - marking as logged in",
+          source: state.process_name
+        )
+
+        mark_logged_in(state)
+
+      state.account && state.account != "" ->
+        Logger.info("#{log_prefix}, using configured account: #{state.account}",
+          source: state.process_name
+        )
+
+        mark_logged_in(state)
+
+      true ->
+        Logger.info("#{log_prefix}, requesting collateral report", source: state.process_name)
+        send_message(state, "BB", [{263, "1"}, {909, "3"}])
+        %{state | last_received: System.system_time(:second)}
+    end
+  end
+
+  defp mark_logged_in(state) do
+    state
+    |> Map.put(:logged_in, true)
+    |> Map.put(:last_received, System.system_time(:second))
+    |> process_pending_subscriptions()
+  end
+
+  defp split_raw_fields(raw_msg) do
+    raw_msg
+    |> String.split(<<1>>, trim: true)
+    |> Enum.flat_map(fn field ->
+      case String.split(field, "=", parts: 2) do
+        [tag, value] -> [{tag, value}]
+        _ -> []
+      end
+    end)
   end
 
   defp extract_instruments_from_msg(msg) do
@@ -799,13 +683,11 @@ defmodule FixAlchemy.Client do
         |> Enum.join(<<1>>)
 
       msg = <<1>> <> msg
-      length = String.length(msg)
+      length = byte_size(msg)
       msg = "8=#{state.fix_version}" <> <<1>> <> "9=#{length}" <> msg <> <<1>>
 
       checksum = Parser.calculate_checksum(msg)
       full_msg = msg <> "10=#{checksum}" <> <<1>>
-
-      _msg_readable = String.replace(full_msg, <<1>>, "|")
 
       :gen_tcp.send(state.socket, full_msg)
     end
@@ -824,35 +706,71 @@ defmodule FixAlchemy.Client do
     ret
   end
 
+  defp process_pending_subscriptions(%{pending_subscriptions: []} = state), do: state
+
   defp process_pending_subscriptions(state) do
-    if length(state.pending_subscriptions) > 0 do
-      Logger.info("Processing #{length(state.pending_subscriptions)} pending subscriptions",
+    Logger.info("Processing #{length(state.pending_subscriptions)} pending subscriptions",
+      source: state.process_name
+    )
+
+    send_market_data_request(state, state.pending_subscriptions)
+    %{state | pending_subscriptions: []}
+  end
+
+  defp send_market_data_request(state, instruments) do
+    no_symbols = length(instruments)
+    symbols = Enum.map(instruments, &{55, &1})
+
+    send_message(
+      state,
+      "V",
+      [
+        {262, "md_#{no_symbols}"},
+        {263, "1"},
+        {264, "1"},
+        {265, "1"},
+        {267, "2"},
+        {269, "0"},
+        {269, "1"},
+        {146, "#{no_symbols}"}
+      ] ++ symbols
+    )
+  end
+
+  @impl true
+  def handle_cast({:subscribe_market_data, instruments, pubsub_module, pubsub_topic}, state) do
+    new_state = %{state | pubsub_module: pubsub_module, pubsub_topic: pubsub_topic}
+
+    if state.logged_in do
+      send_market_data_request(new_state, instruments)
+      {:noreply, new_state}
+    else
+      Logger.warning("Cannot subscribe to market data - not logged in yet, adding to pending list",
         source: state.process_name
       )
 
-      instruments = state.pending_subscriptions
-      no_symbols = length(instruments)
-      symbols = Enum.map(instruments, &{55, &1})
-
-      send_message(
-        state,
-        "V",
-        [
-          {262, "md_#{no_symbols}"},
-          {263, "1"},
-          {264, "1"},
-          {265, "1"},
-          {267, "2"},
-          {269, "0"},
-          {269, "1"},
-          {146, "#{no_symbols}"}
-        ] ++ symbols
-      )
-
-      %{state | pending_subscriptions: []}
-    else
-      state
+      pending = new_state.pending_subscriptions ++ instruments
+      {:noreply, %{new_state | pending_subscriptions: pending}}
     end
+  end
+
+  @impl true
+  def handle_cast({:unsubscribe_market_data, instruments}, state) do
+    Enum.each(instruments, fn instrument ->
+      send_message(state, "V", [
+        {262, "md_#{instrument}"},
+        {263, "2"},
+        {264, "1"},
+        {265, "1"},
+        {267, "2"},
+        {269, "0"},
+        {269, "1"},
+        {146, "1"},
+        {55, instrument}
+      ])
+    end)
+
+    {:noreply, state}
   end
 
   @impl true
@@ -861,6 +779,7 @@ defmodule FixAlchemy.Client do
     {:noreply, state}
   end
 
+  @impl true
   def handle_cast(:request_positions, state) do
     req_id = "pos_#{System.system_time(:millisecond)}"
     today = DateTime.utc_now() |> DateTime.to_date() |> Date.to_iso8601(:basic)
@@ -878,12 +797,14 @@ defmodule FixAlchemy.Client do
     {:noreply, state}
   end
 
+  @impl true
   def handle_cast({:request_positions, interval}, state) do
     send(self(), :refresh_positions)
     Process.send_after(self(), :refresh_positions, interval)
     handle_cast(:request_positions, state)
   end
 
+  @impl true
   def handle_cast(:request_orders, state) do
     req_id = "orders_#{System.system_time(:millisecond)}"
 
@@ -900,18 +821,22 @@ defmodule FixAlchemy.Client do
     {:reply, state.account, state}
   end
 
+  @impl true
   def handle_call({:get_instrument, instrument}, _from, state) do
     {:reply, state.instruments[instrument], state}
   end
 
+  @impl true
   def handle_call(:list_instruments, _from, state) do
     {:reply, Map.keys(state.instruments), state}
   end
 
+  @impl true
   def handle_call(:get_collateral, _from, state) do
     {:reply, state.collateral, state}
   end
 
+  @impl true
   def handle_call(:request_collateral, _from, state) do
     if MapSet.member?(state.rejected_message_types, "BB") do
       {:reply, {:error, :unsupported}, state}
@@ -921,10 +846,12 @@ defmodule FixAlchemy.Client do
     end
   end
 
+  @impl true
   def handle_call(:get_positions, _from, state) do
     {:reply, state.positions, state}
   end
 
+  @impl true
   def handle_call({:get_positions_by_symbol, symbol}, _from, state) do
     positions =
       state.positions
@@ -934,14 +861,17 @@ defmodule FixAlchemy.Client do
     {:reply, positions, state}
   end
 
+  @impl true
   def handle_call({:get_position, position_id}, _from, state) do
     {:reply, Map.get(state.positions, position_id), state}
   end
 
+  @impl true
   def handle_call(:get_orders, _from, state) do
     {:reply, state.orders, state}
   end
 
+  @impl true
   def handle_call({:get_order, order_id}, _from, state) do
     {:reply, Map.get(state.orders, order_id), state}
   end
@@ -962,8 +892,7 @@ defmodule FixAlchemy.Client do
 
   def subscribe_market_data(pid, instruments, pubsub_module, pubsub_topic)
       when is_list(instruments) do
-    send(pid, {:subscribe_market_data, instruments, pubsub_module, pubsub_topic})
-    :ok
+    GenServer.cast(pid, {:subscribe_market_data, instruments, pubsub_module, pubsub_topic})
   end
 
   @doc """
@@ -975,8 +904,7 @@ defmodule FixAlchemy.Client do
   end
 
   def unsubscribe_market_data(pid, instruments) when is_list(instruments) do
-    send(pid, {:unsubscribe_market_data, instruments})
-    :ok
+    GenServer.cast(pid, {:unsubscribe_market_data, instruments})
   end
 
   @doc """
@@ -1095,7 +1023,7 @@ defmodule FixAlchemy.Client do
 
       FixAlchemy.Client.close_position_by_id(conn, "74615492", 1000)
   """
-  @spec close_position_by_id(GenServer.server(), binary(), integer(), keyword()) :: :ok
+  @spec close_position_by_id(GenServer.server(), binary(), integer() | nil, keyword()) :: :ok | {:error, term()}
   def close_position_by_id(conn, position_id, size, opts \\ []) do
     position = get_position(conn, position_id)
 
@@ -1440,14 +1368,10 @@ defmodule FixAlchemy.Client do
   """
   @spec get_account_summary(GenServer.server()) :: map() | nil
   def get_account_summary(conn) do
-    require Logger
     collateral = get_collateral(conn)
 
     cond do
       collateral ->
-        #        Logger.debug("Collateral map keys: #{inspect(Map.keys(collateral))}")
-        #        Logger.debug("Full collateral data: #{inspect(collateral)}")
-
         balance = parse_collateral_float(Map.get(collateral, :end_cash))
         margin_used = parse_collateral_float(Map.get(collateral, :margin_used))
 
@@ -1539,4 +1463,14 @@ defmodule FixAlchemy.Client do
   defp normalize_side(side) when side in [1, "buy", "b", "Buy", "BUY", "B", :buy], do: 1
   defp normalize_side(side) when side in [2, "sell", "s", "Sell", "SELL", "S", :sell], do: 2
   defp normalize_side(_), do: nil
+
+  defp maybe_broadcast(nil, _topic, _message), do: :ok
+
+  defp maybe_broadcast(pubsub_module, topic, message) do
+    if Code.ensure_loaded?(Phoenix.PubSub) do
+      Phoenix.PubSub.broadcast(pubsub_module, topic, message)
+    else
+      :ok
+    end
+  end
 end

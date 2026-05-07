@@ -5,9 +5,9 @@ defmodule FixAlchemy.ParserRealMessagesTest do
   @spec_file Path.join([__DIR__, "..", "..", "..", "FIXFXCM10.xml"])
 
   setup do
-    spec_hash = Parser.init(spec_file: @spec_file)
-    on_exit(fn -> Parser.cleanup(spec_hash) end)
-    {:ok, spec_hash: spec_hash}
+    {spec_name, _modules} = Parser.init(spec_file: @spec_file)
+    on_exit(fn -> Parser.cleanup() end)
+    {:ok, spec_name: spec_name}
   end
 
   # Real messages from FXCM production (using | for SOH)

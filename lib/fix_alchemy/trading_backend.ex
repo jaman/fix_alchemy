@@ -135,7 +135,6 @@ defmodule FixAlchemy.TradingBackend do
   """
   def connect(connection_id, config) do
     require Logger
-    #    Logger.debug("FixAlchemy: Starting FIX client for connection: #{connection_id}")
 
     base_opts = config
 
@@ -152,8 +151,10 @@ defmodule FixAlchemy.TradingBackend do
         spec_file = Keyword.get(base_opts, :fix_spec_path)
         base_opts |> Keyword.delete(:fix_spec_path) |> Keyword.put(:spec_file, spec_file)
       else
-        spec_file = Path.join([File.cwd!(), "..", "FIXFXCM10.xml"]) |> Path.expand()
-        Keyword.put(base_opts, :spec_file, spec_file)
+        case Application.get_env(:fix_alchemy, :spec_file) do
+          nil -> base_opts
+          spec_file -> Keyword.put(base_opts, :spec_file, spec_file)
+        end
       end
 
     sender_comp_id_md = Keyword.get(config, :sender_comp_id_md)
@@ -175,10 +176,6 @@ defmodule FixAlchemy.TradingBackend do
       |> Keyword.delete(:port_md)
 
     if dual_session do
-      #      Logger.debug("FixAlchemy: Starting dual-session mode (trading + MD)")
-      #      Logger.debug("  Trading: #{Keyword.get(config, :host)}:#{Keyword.get(config, :port)}")
-      #      Logger.debug("  MD: #{host_md}:#{port_md}")
-
       trading_opts = Keyword.put(base_opts, :session_type, :trading)
 
       md_opts =
@@ -194,7 +191,6 @@ defmodule FixAlchemy.TradingBackend do
         {:ok, trading_pid}
       end
     else
-      #      Logger.debug("FixAlchemy: Starting single-session mode")
       trading_opts = Keyword.put(base_opts, :session_type, :trading)
 
       with {:ok, trading_pid} <- start_session({connection_id, :trading}, trading_opts),

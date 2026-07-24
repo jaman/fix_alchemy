@@ -105,6 +105,10 @@ defmodule FixAlchemy.Portfolio do
 
   @impl true
   def handle_cast({:fix_message, "8", raw_msg}, state) do
+    Logger.info("ExecutionReport raw: #{String.replace(raw_msg, <<1>>, "|")}",
+      source: state.process_name
+    )
+
     msg = decode(raw_msg, state)
     order = Map.delete(msg, :raw)
     order_id = Map.get(msg, :cl_ord_id) || Map.get(msg, :order_id)

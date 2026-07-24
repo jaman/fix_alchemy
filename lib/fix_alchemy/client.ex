@@ -16,8 +16,8 @@ defmodule FixAlchemy.Client do
   ## Examples
 
       {:ok, session} = FixAlchemy.SessionSupervisor.start_link(
-        connection_id: "fxcm_demo",
-        host: "fixdemo.fxcorporate.com",
+        connection_id: "demo",
+        host: "fix.example.com",
         port: 9043,
         username: "demo_user",
         sender_comp_id: "CLIENT1",
@@ -41,7 +41,7 @@ defmodule FixAlchemy.Client do
   @admin_msg_types ["0", "1", "2", "3", "4", "5", "A"]
   @rebuilt_header_tags ["8", "9", "35", "34", "49", "52", "56", "57", "10", "43", "122"]
 
-  @enforce_keys [:host, :port, :username, :sender_comp_id]
+  @enforce_keys [:host, :port, :username, :sender_comp_id, :target_comp_id]
   defstruct [
     :connection_id,
     :session_type,
@@ -50,6 +50,7 @@ defmodule FixAlchemy.Client do
     :username,
     :password,
     :sender_comp_id,
+    :target_comp_id,
     :target_sub_id,
     :socket,
     :sequence,
@@ -67,7 +68,6 @@ defmodule FixAlchemy.Client do
     fix_version: "FIX.4.4",
     heartbeat_interval: 30,
     reset_seq_number: "Y",
-    target_comp_id: "FXCM",
     process_name: "",
     user_on_login: false,
     validate_checksum: false,
@@ -97,7 +97,7 @@ defmodule FixAlchemy.Client do
     * `:sender_comp_id` - Sender component ID (required)
     * `:password` - FIX password (optional)
     * `:target_sub_id` - Target sub ID (optional)
-    * `:target_comp_id` - Target component ID (default: "FXCM")
+    * `:target_comp_id` - Target component ID (required)
     * `:fix_version` - FIX version string (default: "FIX.4.4")
     * `:heartbeat_interval` - Heartbeat interval in seconds (default: 30)
     * `:reset_seq_number` - Reset sequence on login (default: "Y")
@@ -277,6 +277,7 @@ defmodule FixAlchemy.Client do
       |> append_field(77, opts[:position_effect])
       |> append_field(9041, opts[:fxcm_pos_id])
 
+    Logger.info("NewOrderSingle out: #{inspect(fields)}")
     send_custom_message(conn, {"D", fields})
   end
 
@@ -1476,7 +1477,7 @@ defmodule FixAlchemy.Client do
   end
 
   defp session_option_keys do
-    %__MODULE__{host: nil, port: nil, username: nil, sender_comp_id: nil}
+    %__MODULE__{host: nil, port: nil, username: nil, sender_comp_id: nil, target_comp_id: nil}
     |> Map.from_struct()
     |> Map.keys()
   end

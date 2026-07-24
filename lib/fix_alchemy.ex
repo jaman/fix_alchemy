@@ -8,7 +8,7 @@ defmodule FixAlchemy do
   ## Quick Start
 
       {:ok, client} = FixAlchemy.connect(
-        host: "fixdemo.fxcorporate.com",
+        host: "fix.example.com",
         port: 9043,
         username: "demo_user",
         sender_comp_id: "CLIENT1",
@@ -43,7 +43,7 @@ defmodule FixAlchemy do
     * `:sender_comp_id` - Sender component ID (required)
     * `:password` - FIX password (optional)
     * `:target_sub_id` - Target sub ID (optional)
-    * `:target_comp_id` - Target component ID (default: "FXCM")
+    * `:target_comp_id` - Target component ID (required)
     * `:fix_version` - FIX version string (default: "FIX.4.4")
     * `:heartbeat_interval` - Heartbeat interval in seconds (default: 30)
     * `:reset_seq_number` - Reset sequence on login (default: "Y")
@@ -54,7 +54,7 @@ defmodule FixAlchemy do
   ## Examples
 
       {:ok, client} = FixAlchemy.connect(
-        host: "fixdemo.fxcorporate.com",
+        host: "fix.example.com",
         port: 9043,
         username: "demo_user",
         sender_comp_id: "CLIENT1",

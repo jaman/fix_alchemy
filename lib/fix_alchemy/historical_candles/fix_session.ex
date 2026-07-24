@@ -5,8 +5,8 @@ defmodule FixAlchemy.HistoricalCandles.FixSession do
   Issues a MarketDataRequest snapshot with FXCM's timing-interval and
   date-window fields (FXCMTimingInterval 9011, FXCMStartDate/Time 9012/9013,
   FXCMEndDate/Time 9014/9015); the venue answers with one
-  MarketDataSnapshotFullRefresh per candle. Unlike the anonymous CandleData
-  archive, this returns current data because the session is logged in.
+  MarketDataSnapshotFullRefresh per candle. Because the session is logged in,
+  this returns current data.
 
   FXCM's interval enum has no 4h value, so 4h is served by aggregating
   hourly candles.

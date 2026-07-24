@@ -17,8 +17,7 @@ routed and discarded without being decoded.
   type, over the fields it reads. Unhandled types are not decoded.
 - **Pluggable session behaviour.** The engine runs the FIX session protocol.
   The logon handshake and per-message reactions are supplied as a function; the
-  default is a plain FIX session, and broker adapters (such as `fxcm_alchemy`)
-  provide their own.
+  default is a plain FIX session, and a broker adapter provides its own.
 - **Optional, off by default.** TLS, inbound checksum validation, and sequence
   recovery — gap detection, ResendRequest, SequenceReset, and message replay.
 

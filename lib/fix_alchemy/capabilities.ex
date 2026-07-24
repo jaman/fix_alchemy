@@ -34,7 +34,8 @@ defmodule FixAlchemy.Capabilities do
           order_cancel: boolean(),
           order_amend: boolean(),
           brackets: boolean(),
-          contingency_types: [atom()]
+          protections: [atom()],
+          contingencies: [atom()]
         }
 
   @spec from_spec(module(), module()) :: t()
@@ -50,7 +51,8 @@ defmodule FixAlchemy.Capabilities do
       order_cancel: messages_module.defined?("F"),
       order_amend: messages_module.defined?("G"),
       brackets: order_entry and order_list,
-      contingency_types: if(order_list, do: [:oco, :oto, :els], else: [])
+      protections: if(order_entry and order_list, do: [:stop_loss, :take_profit], else: []),
+      contingencies: if(order_list, do: [:oco, :oto, :els], else: [])
     }
   end
 

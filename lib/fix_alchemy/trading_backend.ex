@@ -347,11 +347,6 @@ defmodule FixAlchemy.TradingBackend do
     end
   end
 
-  @doc """
-  Stop a FIX connection.
-
-  Stops the FIX client process for the given connection ID.
-  """
   def disconnect(connection_id) do
     require Logger
     Logger.debug("FixAlchemy: Stopping FIX sessions for connection: #{connection_id}")
@@ -468,18 +463,12 @@ defmodule FixAlchemy.TradingBackend do
     end)
   end
 
-  @doc """
-  Trading capabilities derived from the connection's FIX specification.
-  """
   def get_capabilities(connection_id) do
     with_client(connection_id, fn pid ->
       {:ok, FixAlchemy.Client.get_capabilities(pid)}
     end)
   end
 
-  @doc """
-  Working orders for the connection, normalized via `FixAlchemy.Orders`.
-  """
   def get_orders(connection_id) do
     with_client(connection_id, fn _pid ->
       {:ok,

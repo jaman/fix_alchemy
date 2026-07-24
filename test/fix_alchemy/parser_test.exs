@@ -79,7 +79,6 @@ defmodule FixAlchemy.ParserTest do
       msg1 = build_fix_message("A", [{"49", "SENDER"}, {"56", "TARGET"}])
       msg2 = build_fix_message("0", [{"49", "SENDER"}, {"56", "TARGET"}])
 
-      # First call: partial message
       split_point = div(String.length(msg1), 2)
       partial1 = String.slice(msg1, 0, split_point)
       {buffer1, messages1} = Parser.parse(partial1)
@@ -87,7 +86,6 @@ defmodule FixAlchemy.ParserTest do
       assert buffer1 != ""
       assert messages1 == []
 
-      # Second call: remainder of first message + complete second message
       remainder = String.slice(msg1, split_point, String.length(msg1))
       {buffer2, messages2} = Parser.parse(buffer1 <> remainder <> msg2)
 
@@ -102,13 +100,11 @@ defmodule FixAlchemy.ParserTest do
       msg2 = build_fix_message("0", [{"49", "SENDER"}, {"56", "TARGET"}])
       msg3 = build_fix_message("1", [{"49", "SENDER"}, {"56", "TARGET"}])
 
-      # First packet: partial message
       packet1 = String.slice(msg1, 0, 15)
       {buffer1, msgs1} = Parser.parse(packet1)
       assert msgs1 == []
       assert buffer1 != ""
 
-      # Second packet: rest of msg1 + complete msg2 + start of msg3
       remainder1 = String.slice(msg1, 15, String.length(msg1))
       partial3 = String.slice(msg3, 0, 20)
       packet2 = remainder1 <> msg2 <> partial3
@@ -430,7 +426,6 @@ defmodule FixAlchemy.ParserTest do
           Parser.parse(msg)
         end)
 
-      # Should parse in under 1000 microseconds (1ms)
       assert time < 1000, "Parsing took #{time}µs, expected < 1000µs"
     end
 
@@ -447,7 +442,6 @@ defmodule FixAlchemy.ParserTest do
         end)
 
       assert length(messages) == 3
-      # Should parse 3 messages in under 1000 microseconds (1ms)
       assert time < 1000, "Parsing 3 messages took #{time}µs, expected < 1000µs"
     end
   end

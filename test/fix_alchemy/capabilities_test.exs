@@ -40,8 +40,16 @@ defmodule FixAlchemy.CapabilitiesTest do
     capabilities = Capabilities.from_spec(ctx.fields, ctx.messages)
 
     assert capabilities.brackets
-    assert :oco in capabilities.contingency_types
-    assert :els in capabilities.contingency_types
+    assert :oco in capabilities.contingencies
+    assert :els in capabilities.contingencies
+  end
+
+  test "advertises stop-loss and take-profit protections when brackets are supported", ctx do
+    capabilities = Capabilities.from_spec(ctx.fields, ctx.messages)
+
+    assert :stop_loss in capabilities.protections
+    assert :take_profit in capabilities.protections
+    refute :trailing_stop in capabilities.protections
   end
 
   test "a spec without order messages yields no trading capability" do

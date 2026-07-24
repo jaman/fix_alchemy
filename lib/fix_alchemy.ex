@@ -89,9 +89,6 @@ defmodule FixAlchemy do
     :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
   end
 
-  @doc """
-  Disconnect from a FIX server.
-  """
   @spec disconnect(GenServer.server()) :: :ok
   defdelegate disconnect(conn), to: Client, as: :stop
 
@@ -108,9 +105,6 @@ defmodule FixAlchemy do
     Client.subscribe_market_data(conn, instruments, nil, nil)
   end
 
-  @doc """
-  Unsubscribe from market data for one or more instruments.
-  """
   @spec unsubscribe_market_data(GenServer.server(), binary() | [binary()]) :: :ok
   defdelegate unsubscribe_market_data(conn, instruments), to: Client
 
@@ -174,9 +168,6 @@ defmodule FixAlchemy do
           :ok | {:error, term()}
   defdelegate close_position_by_id(conn, position_id, size, opts \\ []), to: Client
 
-  @doc """
-  Get the account ID for a connection.
-  """
   @spec get_account(GenServer.server()) :: binary()
   defdelegate get_account(conn), to: Client
 
@@ -197,21 +188,12 @@ defmodule FixAlchemy do
   @spec request_collateral(GenServer.server()) :: :ok
   defdelegate request_collateral(conn), to: Client
 
-  @doc """
-  Request the list of available instruments from the server.
-  """
   @spec request_instruments(GenServer.server()) :: :ok
   defdelegate request_instruments(conn), to: Client
 
-  @doc """
-  List all instruments currently known to the client.
-  """
   @spec list_instruments(GenServer.server()) :: [binary()]
   defdelegate list_instruments(conn), to: Client
 
-  @doc """
-  Get current market data for a specific instrument.
-  """
   @spec get_instrument(GenServer.server(), binary()) :: map() | nil
   defdelegate get_instrument(conn, instrument), to: Client
 
@@ -236,18 +218,9 @@ defmodule FixAlchemy do
   @spec get_positions(GenServer.server()) :: map()
   defdelegate get_positions(conn), to: Client
 
-  @doc """
-  Get positions for a specific symbol.
-
-  Returns a list of positions for the given symbol.
-  Useful for hedging accounts where multiple positions can exist per symbol.
-  """
   @spec get_positions_by_symbol(GenServer.server(), binary()) :: [map()]
   defdelegate get_positions_by_symbol(conn, symbol), to: Client
 
-  @doc """
-  Get a specific position by ID.
-  """
   @spec get_position(GenServer.server(), binary()) :: map() | nil
   defdelegate get_position(conn, position_id), to: Client
 
@@ -268,9 +241,6 @@ defmodule FixAlchemy do
   @spec get_orders(GenServer.server()) :: map()
   defdelegate get_orders(conn), to: Client
 
-  @doc """
-  Get a specific order by ID.
-  """
   @spec get_order(GenServer.server(), binary()) :: map() | nil
   defdelegate get_order(conn, order_id), to: Client
 

@@ -3,8 +3,7 @@ defmodule FixAlchemy.MarketData do
   Per-session market data handler.
 
   Owns the instrument table for one FIX session and processes market data
-  messages (`X`, `W`, `y`) off the session process, so a decode failure or a
-  burst of updates never stalls or kills the FIX session itself.
+  messages (`X`, `W`, `y`) off the session process.
   """
 
   use GenServer

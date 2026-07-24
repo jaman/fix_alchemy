@@ -29,9 +29,6 @@ defmodule FixAlchemy.Sequence do
           | {:gap, pos_integer(), pos_integer(), t()}
           | {:too_low, pos_integer(), t()}
 
-  @doc """
-  Build sequence state starting at 1 in both directions.
-  """
   @spec new() :: t()
   def new, do: %__MODULE__{}
 
@@ -41,17 +38,11 @@ defmodule FixAlchemy.Sequence do
   @spec reset(t()) :: t()
   def reset(%__MODULE__{}), do: %__MODULE__{}
 
-  @doc """
-  Take the next outbound MsgSeqNum.
-  """
   @spec next_outbound(t()) :: {pos_integer(), t()}
   def next_outbound(%__MODULE__{next_outbound: seq} = sequence) do
     {seq, %{sequence | next_outbound: seq + 1}}
   end
 
-  @doc """
-  The MsgSeqNum the next outbound message will carry.
-  """
   @spec peek_outbound(t()) :: pos_integer()
   def peek_outbound(%__MODULE__{next_outbound: seq}), do: seq
 
@@ -66,15 +57,9 @@ defmodule FixAlchemy.Sequence do
 
   def skip_outbound_to(sequence, _seq), do: sequence
 
-  @doc """
-  The next inbound sequence number this session expects.
-  """
   @spec expected_inbound(t()) :: pos_integer()
   def expected_inbound(%__MODULE__{expected_inbound: expected}), do: expected
 
-  @doc """
-  Whether a ResendRequest is outstanding.
-  """
   @spec resend_pending?(t()) :: boolean()
   def resend_pending?(%__MODULE__{resend_pending: pending}), do: pending
 

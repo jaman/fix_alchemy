@@ -3,10 +3,8 @@ defmodule FixAlchemy.Session.Fxcm do
   FXCM's session reaction — its login handshake, account discovery, and
   routing of market-data/trading messages to the per-session handlers.
 
-  This is the reference broker adapter and is slated to move to a standalone
-  `fxcm_alchemy` package; it lives here temporarily so the reaction seam can be
-  proven against the existing tests. Nothing in the generic engine references
-  it — it is wired in purely as the `:react` function value.
+  This is the reference broker adapter. Nothing in the generic engine
+  references it — it is wired in purely as the `:react` function value.
 
   The FXCM flow: on logon, send UserRequest (BE); on UserResponse (BF), send
   CollateralInquiry (BB) unless the account is already known; on
@@ -21,9 +19,6 @@ defmodule FixAlchemy.Session.Fxcm do
   @market_data ["X", "W", "y", "Y"]
   @portfolio ["8", "9", "AP", "AO", "j"]
 
-  @doc """
-  React to a session trigger, returning `FixAlchemy.Session` commands.
-  """
   @spec react(FixAlchemy.Session.trigger(), binary(), map()) :: [FixAlchemy.Session.command()]
   def react(:logon, _raw, %{user_on_login: false} = ctx) do
     [{:send, "BE", user_request(ctx)}]

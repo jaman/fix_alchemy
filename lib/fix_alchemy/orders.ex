@@ -4,8 +4,7 @@ defmodule FixAlchemy.Orders do
 
   `FixAlchemy.Portfolio` keeps active orders as raw parsed messages keyed by
   order id; this module turns them into the backend-neutral order shape the
-  platform renders and acts on. Unknown FIX codes pass through untouched so
-  venue-specific values remain visible instead of being masked.
+  platform renders and acts on. Unknown FIX codes pass through untouched.
   """
 
   @sides %{"1" => :buy, "2" => :sell}

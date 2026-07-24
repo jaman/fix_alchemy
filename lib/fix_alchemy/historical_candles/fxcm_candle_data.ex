@@ -1,8 +1,7 @@
 defmodule FixAlchemy.HistoricalCandles.FxcmCandleData do
   @moduledoc """
   Historical candles from FXCM's public CandleData repository
-  (https://candledata.fxcorporate.com) — the same source the backtesting
-  system fetches from.
+  (https://candledata.fxcorporate.com).
 
   Weekly m1 CSVs are downloaded once into a local cache (immutable past
   weeks are kept; the current week refreshes after a short TTL) and

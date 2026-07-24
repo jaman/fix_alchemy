@@ -138,9 +138,6 @@ defmodule FixAlchemy.Client do
     FixAlchemy.SessionSupervisor.stop(connection_id, session_type)
   end
 
-  @doc """
-  Subscribe to market data for one or more instruments.
-  """
   @spec subscribe_market_data(
           GenServer.server(),
           binary() | [binary()],
@@ -157,9 +154,6 @@ defmodule FixAlchemy.Client do
     GenServer.cast(pid, {:subscribe_market_data, instruments, pubsub_module, pubsub_topic})
   end
 
-  @doc """
-  Unsubscribe from market data for one or more instruments.
-  """
   @spec unsubscribe_market_data(GenServer.server(), binary() | [binary()]) :: :ok
   def unsubscribe_market_data(pid, instrument) when is_binary(instrument) do
     unsubscribe_market_data(pid, [instrument])
@@ -169,67 +163,43 @@ defmodule FixAlchemy.Client do
     GenServer.cast(pid, {:unsubscribe_market_data, instruments})
   end
 
-  @doc """
-  Send a custom FIX message.
-  """
   @spec send_custom_message(GenServer.server(), {binary(), list()}) :: :ok
   def send_custom_message(conn, {type, fields}) do
     GenServer.cast(conn, {:send_message, type, fields})
   end
 
-  @doc """
-  Get the account ID for this connection.
-  """
   @spec get_account(GenServer.server()) :: binary() | nil
   def get_account(conn) do
     GenServer.call(conn, :get_account)
   end
 
-  @doc """
-  Get the current collateral report data.
-  """
   @spec get_collateral(GenServer.server()) :: map() | nil
   def get_collateral(conn) do
     {connection_id, session_type} = session_key(conn)
     Portfolio.get_collateral(connection_id, session_type)
   end
 
-  @doc """
-  Request a new collateral report from the server.
-  """
   @spec request_collateral(GenServer.server()) :: :ok | {:error, :unsupported}
   def request_collateral(conn) do
     GenServer.call(conn, :request_collateral)
   end
 
-  @doc """
-  Request the list of available instruments from the server.
-  """
   @spec request_instruments(GenServer.server()) :: :ok
   def request_instruments(conn) do
     send_custom_message(conn, {"x", [{320, 2}, {559, "4"}]})
   end
 
-  @doc """
-  Trading capabilities derived from this session's FIX specification.
-  """
   @spec get_capabilities(GenServer.server()) :: FixAlchemy.Capabilities.t()
   def get_capabilities(conn) do
     GenServer.call(conn, :get_capabilities)
   end
 
-  @doc """
-  List all instruments currently known to this session.
-  """
   @spec list_instruments(GenServer.server()) :: [binary()]
   def list_instruments(conn) do
     {connection_id, session_type} = session_key(conn)
     MarketData.list_instruments(connection_id, session_type)
   end
 
-  @doc """
-  Get market data for a specific instrument.
-  """
   @spec get_instrument(GenServer.server(), binary()) :: map() | nil
   def get_instrument(conn, instrument) do
     {connection_id, session_type} = session_key(conn)
@@ -418,7 +388,7 @@ defmodule FixAlchemy.Client do
   Get all cached positions.
 
   Returns a map of position_id => position data.
-  For hedging accounts (like FXCM), multiple positions can exist for the same symbol.
+  For hedging accounts, multiple positions can exist for the same symbol.
   """
   @spec get_positions(GenServer.server()) :: map()
   def get_positions(conn) do
@@ -426,48 +396,29 @@ defmodule FixAlchemy.Client do
     Portfolio.get_positions(connection_id, session_type)
   end
 
-  @doc """
-  Get positions for a specific symbol.
-
-  Returns a list of positions for the given symbol (useful for hedging accounts).
-  """
   @spec get_positions_by_symbol(GenServer.server(), binary()) :: [map()]
   def get_positions_by_symbol(conn, symbol) do
     {connection_id, session_type} = session_key(conn)
     Portfolio.get_positions_by_symbol(connection_id, session_type, symbol)
   end
 
-  @doc """
-  Get a specific position by ID.
-  """
   @spec get_position(GenServer.server(), binary()) :: map() | nil
   def get_position(conn, position_id) do
     {connection_id, session_type} = session_key(conn)
     Portfolio.get_position(connection_id, session_type, position_id)
   end
 
-  @doc """
-  Request open orders from the server.
-  """
   @spec request_orders(GenServer.server()) :: :ok
   def request_orders(conn) do
     GenServer.cast(conn, :request_orders)
   end
 
-  @doc """
-  Get cached open orders.
-  """
   @spec get_orders(GenServer.server()) :: map()
   def get_orders(conn) do
     {connection_id, session_type} = session_key(conn)
     Portfolio.get_orders(connection_id, session_type)
   end
 
-  @doc """
-  Get a specific order by ID.
-
-  Returns the cached order data or nil if not found.
-  """
   @spec get_order(GenServer.server(), binary()) :: map() | nil
   def get_order(conn, order_id) do
     {connection_id, session_type} = session_key(conn)
@@ -729,11 +680,6 @@ defmodule FixAlchemy.Client do
     send_custom_message(conn, {"D", fields})
   end
 
-  @doc """
-  Get account summary in platform standard format.
-
-  Returns key account metrics from the collateral report.
-  """
   @spec get_account_summary(GenServer.server()) :: map() | nil
   def get_account_summary(conn) do
     {connection_id, session_type} = session_key(conn)

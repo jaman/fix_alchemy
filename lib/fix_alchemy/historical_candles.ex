@@ -2,13 +2,11 @@ defmodule FixAlchemy.HistoricalCandles do
   @moduledoc """
   Behaviour for historical candle sources on FIX connections.
 
-  FIX itself has no universal historical data mechanism — each venue provides
-  its own side channel. A connection selects its source via the
-  `historical_source` config field: the FXCM CandleData archive fetcher
-  (default, public but published with a multi-week lag), `fxcm_fxlite` for
-  current data via the native fxlite platform protocol, `none`, or `custom`
-  with `historical_module` naming any module implementing this behaviour, so
-  users can supply a fetcher for their venue.
+  A connection selects its source via the `historical_source` config field: the
+  FXCM CandleData archive fetcher (default, published with a multi-week lag),
+  `fxcm_fxlite` for current data via the native fxlite platform protocol,
+  `none`, or `custom` with `historical_module` naming any module implementing
+  this behaviour.
   """
 
   @type candle :: %{

@@ -11,8 +11,7 @@ defmodule FixAlchemy.PnL do
       whichever the price map provides
 
   Symbols use the platform's slashed format (`"GBP/JPY"`), which is also how
-  the price map is keyed — the previous cross-pair lookup built an unslashed
-  key and silently returned zero for every genuine cross pair.
+  the price map is keyed.
   """
 
   @type price :: %{bid: number(), ask: number()}

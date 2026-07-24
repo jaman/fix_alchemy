@@ -45,14 +45,7 @@ defmodule FixAlchemy.SpecParser do
         }
 
   @doc """
-  Parse a FIX spec XML file and return structured data.
-
-  ## Parameters
-    * `path` - Absolute or relative path to the FIX spec XML file
-
-  ## Returns
-    * `{:ok, spec_data}` - Successfully parsed spec
-    * `{:error, reason}` - Parsing failed
+  Parse a FIX spec XML file, given an absolute or relative `path`, into structured data.
   """
   @spec parse_spec_file(binary()) :: {:ok, spec_data()} | {:error, term()}
   def parse_spec_file(path) do
@@ -75,16 +68,13 @@ defmodule FixAlchemy.SpecParser do
     e -> {:error, e}
   end
 
-  # Extract FIX version from root element
   defp extract_version(xml) do
     major = get_attribute(xml, "major")
     minor = get_attribute(xml, "minor")
     %{major: major, minor: minor}
   end
 
-  # Extract all field definitions from <fields> section
   defp extract_fields(xml) do
-    # Find <fields> element
     fields_elements = :xmerl_xpath.string(~c"/fix/fields/field", xml)
 
     Enum.reduce(fields_elements, %{}, fn field_elem, acc ->
@@ -92,14 +82,12 @@ defmodule FixAlchemy.SpecParser do
       name = get_attribute(field_elem, "name")
       type = get_attribute(field_elem, "type") || "STRING"
 
-      # Extract enum values if present
       enums = extract_field_enums(field_elem)
 
       Map.put(acc, number, %{name: name, type: type, enums: enums})
     end)
   end
 
-  # Extract enum values from a field element
   defp extract_field_enums(field_elem) do
     value_elements = :xmerl_xpath.string(~c"./value", field_elem)
 
@@ -169,10 +157,8 @@ defmodule FixAlchemy.SpecParser do
 
   defp get_child_elements(_), do: []
 
-  # Get an attribute value from an XML element
   defp get_attribute({:xmlElement, _, _, _, _, _, _, attributes, _, _, _, _}, attr_name)
        when is_binary(attr_name) do
-    # Convert string attribute name to atom for matching
     attr_atom = String.to_atom(attr_name)
 
     Enum.find_value(attributes, fn

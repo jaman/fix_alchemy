@@ -3,10 +3,8 @@ defmodule FixAlchemy.HistoricalCandles.FxcmFxlite do
   Historical candles from the FXCM fxlite trading platform.
 
   Uses `FxliteAlchemy` to log into the same PDAS backend that powers the
-  FXCM web platform and requests candle history directly, so data is
-  current — unlike the public CandleData archive, which publishes with a
-  multi-week lag. Sessions are pooled per server/user and kept logged in
-  between fetches.
+  FXCM web platform and requests candle history directly, so data is current.
+  Sessions are pooled per server/user and kept logged in between fetches.
 
   Connection config keys: `fxlite_username` / `fxlite_password` (default to
   the FIX credentials), `fxlite_url` (default `https://www.fxcorporate.com`)

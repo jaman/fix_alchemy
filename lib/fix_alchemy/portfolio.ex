@@ -4,8 +4,7 @@ defmodule FixAlchemy.Portfolio do
 
   Owns positions, orders, collateral, and account discovery for one FIX
   session. Execution and position reports are processed here, off the session
-  process, so trading state and the TCP session survive independently of any
-  single message's decoding.
+  process.
   """
 
   use GenServer

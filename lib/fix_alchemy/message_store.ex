@@ -13,7 +13,6 @@ defmodule FixAlchemy.MessageStore do
 
   @type t :: term()
 
-  @doc "Create an empty store for a session."
   @callback new(opts :: keyword()) :: t()
 
   @doc "Record an outbound message under its MsgSeqNum."

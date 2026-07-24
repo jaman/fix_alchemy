@@ -28,8 +28,8 @@ defmodule FixAlchemy.PnL do
   def position_pnl(%{symbol: symbol} = position, prices, base_currency) do
     with %{} = price <- Map.get(prices, symbol),
          entry when is_number(entry) <- position[:entry_price],
-         quantity when is_number(quantity) <- position[:quantity] do
-      current = mark_price(price, position.side)
+         quantity when is_number(quantity) <- position[:quantity],
+         current when is_number(current) and current > 0 <- mark_price(price, position.side) do
       pnl_quote = price_diff(current, entry, position.side) * quantity
 
       case quote_to_base_rate(symbol, base_currency, current, prices) do
@@ -43,6 +43,7 @@ defmodule FixAlchemy.PnL do
 
   defp mark_price(%{bid: bid}, :buy), do: bid
   defp mark_price(%{ask: ask}, :sell), do: ask
+  defp mark_price(_price, _side), do: nil
 
   defp price_diff(current, entry, :buy), do: current - entry
   defp price_diff(current, entry, :sell), do: entry - current
@@ -62,8 +63,8 @@ defmodule FixAlchemy.PnL do
     inverse = Map.get(prices, "#{quote_ccy}/#{base_currency}")
 
     cond do
-      is_map(direct) -> 1.0 / direct.bid
-      is_map(inverse) -> inverse.bid
+      is_number(direct[:bid]) and direct[:bid] > 0 -> 1.0 / direct[:bid]
+      is_number(inverse[:bid]) and inverse[:bid] > 0 -> inverse[:bid]
       true -> nil
     end
   end

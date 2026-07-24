@@ -257,10 +257,15 @@ defmodule FixAlchemy.Portfolio do
     symbol = Map.get(msg, :symbol)
     status_report? = exec_type == "I" || Map.get(msg, :mass_status_req_id) != nil
 
-    if symbol && ord_status in ["1", "2"] && !status_report? do
-      apply_fill(positions, msg, order, order_id, state)
-    else
-      positions
+    cond do
+      !(symbol && ord_status in ["1", "2"] && !status_report?) ->
+        positions
+
+      Map.get(msg, :fxcm_pos_id) == nil ->
+        positions
+
+      true ->
+        apply_fill(positions, msg, order, order_id, state)
     end
   end
 
@@ -270,8 +275,7 @@ defmodule FixAlchemy.Portfolio do
     cum_qty = Map.get(msg, :cum_qty) || Map.get(msg, :last_qty) || "0"
     avg_px = Map.get(msg, :avg_px) || Map.get(msg, :last_px)
 
-    fxcm_pos_id = Map.get(msg, :fxcm_pos_id)
-    position_id = fxcm_pos_id || "#{symbol}_#{if side == "1", do: "long", else: "short"}"
+    position_id = Map.get(msg, :fxcm_pos_id)
 
     remaining_qty =
       remaining_quantity(Map.get(positions, position_id), Map.get(msg, :fxcm_ord_type), cum_qty)
@@ -315,6 +319,10 @@ defmodule FixAlchemy.Portfolio do
   defp remaining_quantity(_current_position, _ord_type, cum_qty), do: cum_qty
 
   defp apply_position_report(positions, raw_msg, state) do
+    Logger.info("PositionReport raw: #{String.replace(raw_msg, <<1>>, "|")}",
+      source: state.process_name
+    )
+
     field_map = raw_msg |> Parser.split_fields() |> Map.new()
 
     symbol = Map.get(field_map, "55")
@@ -327,11 +335,12 @@ defmodule FixAlchemy.Portfolio do
     close_pnl = Map.get(msg, :fxcm_pos_close_pnl)
     pos_req_type = Map.get(msg, :pos_req_type)
 
-    qty = long_qty || short_qty || "0"
-    side = if long_qty, do: :buy, else: :sell
+    net = net_quantity(long_qty, short_qty)
+    size = Integer.to_string(abs(net))
+    side = if net >= 0, do: :buy, else: :sell
 
     Logger.info(
-      "PositionReport: symbol=#{symbol}, pos_id=#{pos_id}, #{side} #{qty}, " <>
+      "PositionReport: symbol=#{symbol}, pos_id=#{pos_id}, #{side} #{size} (net #{net}), " <>
         "req_type=#{inspect(pos_req_type)}",
       source: state.process_name
     )
@@ -355,7 +364,7 @@ defmodule FixAlchemy.Portfolio do
 
         positions
 
-      qty == "0" ->
+      net == 0 ->
         Logger.info("Position closed via PositionReport (qty=0): #{pos_id}",
           source: state.process_name
         )
@@ -365,10 +374,10 @@ defmodule FixAlchemy.Portfolio do
       true ->
         position = %{
           symbol: symbol,
-          size: qty,
+          size: size,
           side: side,
-          avg_price: Map.get(msg, :settlement_price) || Map.get(msg, :settl_price),
-          unrealized_pl: Map.get(msg, :settl_curr_amt),
+          avg_price: open_price(field_map, msg),
+          unrealized_pl: Map.get(field_map, "900") || Map.get(msg, :settl_curr_amt),
           position_id: pos_id,
           order_id: Map.get(msg, :order_id),
           last_update: DateTime.utc_now(),
@@ -415,6 +424,30 @@ defmodule FixAlchemy.Portfolio do
 
   defp presence(value) when is_binary(value) and value != "", do: value
   defp presence(_value), do: nil
+
+  defp open_price(field_map, msg) do
+    case parse_float(Map.get(field_map, "9121")) do
+      price when price > 0 -> price
+      _zero -> Map.get(msg, :settlement_price) || Map.get(msg, :settl_price)
+    end
+  end
+
+  defp net_quantity(long_qty, short_qty) do
+    case signed_int(long_qty) do
+      0 -> -abs(signed_int(short_qty))
+      long -> long
+    end
+  end
+
+  defp signed_int(nil), do: 0
+  defp signed_int(value) when is_integer(value), do: value
+
+  defp signed_int(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {int, _remainder} -> int
+      :error -> 0
+    end
+  end
 
   defp parse_float(nil), do: 0.0
 

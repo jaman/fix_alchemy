@@ -62,6 +62,15 @@ defmodule FixAlchemy.PnLTest do
 
       assert PnL.position_pnl(position, prices, "USD") == 0.0
     end
+
+    test "returns zero instead of crashing when the mark side is nil or empty" do
+      sell = %{symbol: "EUR/USD", side: :sell, entry_price: 1.14, quantity: 1000}
+      buy = %{symbol: "EUR/USD", side: :buy, entry_price: 1.14, quantity: 1000}
+
+      assert PnL.position_pnl(sell, %{"EUR/USD" => %{bid: 1.1386, ask: nil}}, "USD") == 0.0
+      assert PnL.position_pnl(buy, %{"EUR/USD" => %{bid: nil, ask: 1.1387}}, "USD") == 0.0
+      assert PnL.position_pnl(sell, %{"EUR/USD" => %{bid: 1.1386}}, "USD") == 0.0
+    end
   end
 
   describe "position_pnl/3 in a JPY account" do

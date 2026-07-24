@@ -25,7 +25,8 @@ defmodule FixAlchemy.ClientSessionTest do
       account: "ACC1",
       user_on_login: true,
       heartbeat_interval: 1,
-      spec_file: @spec_file
+      spec_file: @spec_file,
+      handlers: [FixAlchemy.MarketData, FixAlchemy.Portfolio]
     ]
 
     {:ok, server: server, opts: opts, connection_id: connection_id}

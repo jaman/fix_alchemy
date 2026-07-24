@@ -294,6 +294,7 @@ defmodule FixAlchemy.TradingBackend do
     |> Keyword.put(:connection_id, connection_id)
     |> Keyword.put(:pubsub_module, TradeAlchemy.PubSub)
     |> Keyword.put(:pubsub_topic, "position:#{connection_id}")
+    |> Keyword.put(:handlers, [FixAlchemy.MarketData, FixAlchemy.Portfolio])
     |> Keyword.delete(:sender_comp_id_md)
     |> Keyword.delete(:host_md)
     |> Keyword.delete(:port_md)

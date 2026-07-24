@@ -292,21 +292,35 @@ defmodule FixAlchemy.Client do
   """
   @spec close_position_by_id(GenServer.server(), binary(), integer() | nil, keyword()) ::
           :ok | {:error, term()}
+  @max_order_qty 100_000_000
+
   def close_position_by_id(conn, position_id, size, opts \\ []) do
     with {:ok, position} <- fetch_position(conn, position_id),
          {:ok, symbol} <- fetch_position_symbol(position, position_id),
-         {:ok, actual_size} <- resolve_close_size(size, position, position_id) do
-      close_side = opposite_side(position, position_id)
-      Logger.info("Closing position #{position_id}: #{symbol} #{close_side} #{actual_size}")
+         {:ok, signed_qty} <- resolve_signed_qty(size, position, position_id),
+         {close_side, close_size} = close_order_for(signed_qty, position),
+         :ok <- guard_order_qty(position_id, symbol, close_size) do
+      Logger.info("Closing position #{position_id}: #{symbol} #{close_side} #{close_size}")
 
       opts =
         opts
         |> Keyword.put(:position_effect, "C")
         |> Keyword.put(:fxcm_pos_id, position_id)
 
-      order(conn, symbol, actual_size, close_side, opts)
+      order(conn, symbol, close_size, close_side, opts)
     end
   end
+
+  defp guard_order_qty(position_id, symbol, qty) when qty > @max_order_qty do
+    Logger.error(
+      "Refusing to close #{position_id} (#{symbol}): quantity #{qty} exceeds sane max " <>
+        "#{@max_order_qty} — likely a notional/units mix-up, not sending."
+    )
+
+    {:error, :quantity_too_large}
+  end
+
+  defp guard_order_qty(_position_id, _symbol, _qty), do: :ok
 
   @doc """
   Close all positions for a symbol.
@@ -321,30 +335,32 @@ defmodule FixAlchemy.Client do
       FixAlchemy.Client.close_all_for_symbol(conn, "EUR/USD")
       FixAlchemy.Client.close_all_for_symbol(conn, "USD/JPY", side: :buy)
   """
-  @spec close_all_for_symbol(GenServer.server(), binary(), keyword()) :: :ok
-  def close_all_for_symbol(conn, symbol, opts \\ []) do
-    positions = get_positions_by_symbol(conn, symbol)
+  @spec close_all_for_symbol(GenServer.server(), binary(), keyword()) :: :ok | {:error, term()}
+  def close_all_for_symbol(conn, symbol, _opts \\ []) do
+    net =
+      conn
+      |> get_positions_by_symbol(symbol)
+      |> Enum.reduce(0, fn position, acc -> acc + signed_size(position) end)
 
-    positions =
-      if side = opts[:side] do
-        Enum.filter(positions, &(&1.side == side))
-      else
-        positions
-      end
+    close_net(conn, symbol, net)
+  end
 
-    case positions do
-      [] ->
-        filter_msg = if opts[:side], do: " with side #{opts[:side]}", else: ""
-        Logger.warning("No positions found for #{symbol}#{filter_msg}")
-        :ok
+  defp close_net(_conn, symbol, 0) do
+    Logger.info("No net position to close for #{symbol}")
+    :ok
+  end
 
-      positions ->
-        Enum.each(positions, fn position ->
-          size = String.to_integer(position.size)
-          close_position_by_id(conn, position.position_id, size, opts)
-        end)
+  defp close_net(conn, symbol, net) do
+    close_side = if net > 0, do: :sell, else: :buy
+    qty = abs(net)
 
-        :ok
+    case guard_order_qty(symbol, symbol, qty) do
+      :ok ->
+        Logger.info("Closing net position #{symbol}: #{close_side} #{qty}")
+        order(conn, symbol, qty, close_side, order_type: "1")
+
+      error ->
+        error
     end
   end
 
@@ -1549,13 +1565,12 @@ defmodule FixAlchemy.Client do
     end
   end
 
-  defp resolve_close_size(size, _position, _position_id) when is_integer(size), do: {:ok, size}
+  defp resolve_signed_qty(size, _position, _position_id) when is_integer(size), do: {:ok, size}
 
-  defp resolve_close_size(nil, position, position_id) do
+  defp resolve_signed_qty(nil, position, position_id) do
     case position[:size] do
       nil ->
         Logger.error("Could not determine position size for #{position_id}: #{inspect(position)}")
-
         {:error, :no_size}
 
       size when is_binary(size) ->
@@ -1566,24 +1581,16 @@ defmodule FixAlchemy.Client do
     end
   end
 
-  defp opposite_side(position, position_id) do
-    case position do
-      %{side: :buy} ->
-        :sell
+  defp close_order_for(signed_qty, position) do
+    long? =
+      cond do
+        signed_qty < 0 -> false
+        position[:side] in [:sell, :short] -> false
+        true -> true
+      end
 
-      %{side: :sell} ->
-        :buy
-
-      %{side: :long} ->
-        :sell
-
-      %{side: :short} ->
-        :buy
-
-      _ ->
-        Logger.warning("Position #{position_id} has unknown side, defaulting close to sell")
-        :sell
-    end
+    close_side = if long?, do: :sell, else: :buy
+    {close_side, abs(signed_qty)}
   end
 
   defp append_field(fields, _tag, nil), do: fields

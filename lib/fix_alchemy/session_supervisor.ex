@@ -2,10 +2,15 @@ defmodule FixAlchemy.SessionSupervisor do
   @moduledoc """
   Per-session supervision tree for one FIX connection.
 
-  Supervises the market data handler, the portfolio handler, and the TCP
-  session client for a single `{connection_id, session_type}` pair. Handlers
-  restart independently when a message crashes them; the client restarts on
-  abnormal exits, which re-establishes the TCP session and logs back in.
+  Supervises the session `Client` for a single `{connection_id, session_type}`
+  pair, alongside any per-session handler processes the caller supplies via the
+  `:handlers` option. Handlers are started before the client and restart
+  independently when a message crashes them; the client restarts on abnormal
+  exits, re-establishing the session.
+
+  `:handlers` is a list of modules (or child specs); each module receives the
+  full connection `opts`. The generic engine ships no handlers — a broker
+  adapter supplies its own (e.g. market-data and portfolio processes).
   """
 
   use Supervisor
@@ -44,12 +49,15 @@ defmodule FixAlchemy.SessionSupervisor do
 
   @impl true
   def init(opts) do
-    children = [
-      {FixAlchemy.MarketData, opts},
-      {FixAlchemy.Portfolio, opts},
-      Supervisor.child_spec({FixAlchemy.Client, opts}, restart: :transient)
-    ]
+    handlers = Keyword.get(opts, :handlers, [])
+
+    children =
+      Enum.map(handlers, &handler_child(&1, opts)) ++
+        [Supervisor.child_spec({FixAlchemy.Client, opts}, restart: :transient)]
 
     Supervisor.init(children, strategy: :one_for_one, max_restarts: 5, max_seconds: 60)
   end
+
+  defp handler_child(module, opts) when is_atom(module), do: {module, opts}
+  defp handler_child(child_spec, _opts), do: child_spec
 end

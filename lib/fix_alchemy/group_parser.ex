@@ -6,7 +6,9 @@ defmodule FixAlchemy.GroupParser do
   Each time the delimiter field reappears, a new group entry begins.
   Fields not belonging to the group signal the end of the group.
 
-  Supports nested groups via recursive descent.
+  Nested groups are extracted from each entry's ordered fields via recursive
+  descent, so field ordering — which FIX group semantics depend on — is
+  preserved all the way down.
   """
 
   @type group_spec :: %{
@@ -19,14 +21,14 @@ defmodule FixAlchemy.GroupParser do
   Parse a repeating group from an ordered keyword list of fields.
 
   Returns a list of maps, one per group entry, with nested groups
-  recursively parsed.
+  recursively parsed under their count field.
   """
   @spec parse(keyword(), group_spec()) :: [map()]
   def parse(fields, spec) do
     fields
     |> Enum.drop_while(fn {key, _} -> key != spec.delimiter end)
     |> split_entries(spec, [], [])
-    |> Enum.map(&parse_nested(&1, spec.nested))
+    |> Enum.map(&build_entry(&1, spec.nested))
   end
 
   defp split_entries([], _spec, current, entries) do
@@ -50,24 +52,34 @@ defmodule FixAlchemy.GroupParser do
   end
 
   defp finalize([], entries), do: entries
-  defp finalize(current, entries), do: entries ++ [Map.new(current)]
+  defp finalize(current, entries), do: entries ++ [Enum.reverse(current)]
 
-  defp parse_nested(entry_map, []), do: entry_map
+  defp build_entry(entry_fields, nested_specs) do
+    {remaining, nested_values} =
+      Enum.reduce(nested_specs, {entry_fields, []}, fn {count_field, nested_spec},
+                                                       {fields, extracted} ->
+        case extract_nested(fields, count_field, nested_spec) do
+          :absent -> {fields, extracted}
+          {rest, parsed} -> {rest, [{count_field, parsed} | extracted]}
+        end
+      end)
 
-  defp parse_nested(entry_map, nested_specs) do
-    Enum.reduce(nested_specs, entry_map, fn {count_field, nested_spec}, acc ->
-      case Map.get(acc, count_field) do
-        nil ->
-          acc
+    Map.new(remaining ++ nested_values)
+  end
 
-        _count ->
-          nested_fields =
-            acc
-            |> Map.to_list()
-            |> parse(nested_spec)
+  defp extract_nested(fields, count_field, nested_spec) do
+    if List.keymember?(fields, count_field, 0) do
+      {leading, rest} = Enum.split_while(fields, fn {key, _} -> key != nested_spec.delimiter end)
 
-          Map.put(acc, count_field, nested_fields)
-      end
-    end)
+      {nested_region, trailing} =
+        Enum.split_while(rest, fn {key, _} ->
+          key == nested_spec.delimiter or MapSet.member?(nested_spec.fields, key)
+        end)
+
+      remaining = List.keydelete(leading, count_field, 0) ++ trailing
+      {remaining, parse(nested_region, nested_spec)}
+    else
+      :absent
+    end
   end
 end

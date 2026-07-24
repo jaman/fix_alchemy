@@ -2,36 +2,29 @@ defmodule FixAlchemy.Generator do
   @moduledoc """
   Generates Elixir modules from FIX specification XML files.
 
-  Parses FIX spec XML and generates compiled Elixir modules with:
-  - Field accessor functions
-  - Message parser functions with repeating group support
-  - Message builder functions
-  - Type validation based on spec
+  Parses FIX spec XML and generates compiled Elixir modules with field
+  mappings, message parsers with repeating group support, and data-field
+  metadata.
 
-  Generated modules are compiled to .beam files and cached.
-  Regeneration only occurs when XML spec file changes (mtime check).
+  Generated sources are build artifacts, written to a per-user cache
+  directory (override with `config :fix_alchemy, :generated_dir`) and
+  compiled at runtime — never into an application's `lib/`, so no mix
+  project ever takes ownership of them. The cache key includes the spec
+  file's mtime and a hash of the generator's own code, so both spec edits
+  and generator changes regenerate automatically. Modules already loaded
+  in the VM are reused only when their compiled md5 matches the cache,
+  which recompiles over any stale copy a host application may have loaded.
 
   ## Usage
 
-      # Generate modules from spec file
-      {:ok, modules} = FixAlchemy.Generator.generate("FIXFXCM10.xml")
+      {:ok, modules} = FixAlchemy.Generator.generate("FIX44.xml")
 
-      # Use generated modules
-      alias FixAlchemy.Generated.FIXFXCM10.Messages
+      alias FixAlchemy.Generated.Fix44.Messages
       position_data = Messages.parse_position_report(keyword_list)
-
-  ## Generated Structure
-
-      lib/fix_alchemy/generated/
-        fixfxcm10/
-          fields.ex       # Field number <-> name mappings
-          messages.ex     # Message parsers and builders
-          groups.ex       # Repeating group handlers
   """
 
   require Logger
 
-  @generated_dir "lib/fix_alchemy/generated"
   @cache_file ".fix_generator_cache"
 
   @doc """
@@ -53,44 +46,78 @@ defmodule FixAlchemy.Generator do
       raise "FIX spec file not found: #{abs_path}"
     end
 
-    file_stat = File.stat!(abs_path)
-    mtime = file_stat.mtime
-
-    cache_key = {abs_path, mtime}
+    cache_key = {abs_path, File.stat!(abs_path).mtime, generator_hash()}
 
     case check_cache(cache_key) do
       {:cached, modules} ->
         {:ok, modules}
+
+      {:compile, entry} ->
+        Enum.each(entry.files, &Code.compile_file/1)
+        refreshed = %{entry | md5s: Enum.map(entry.modules, & &1.module_info(:md5))}
+        update_cache(cache_key, refreshed)
+        {:ok, entry.modules}
 
       :generate ->
         do_generate(abs_path, cache_key)
     end
   end
 
-  defp check_cache(cache_key) do
-    cache_path = Path.join(@generated_dir, @cache_file)
+  @doc """
+  Directory holding generated sources.
 
-    case File.read(cache_path) do
-      {:ok, content} ->
-        case :erlang.binary_to_term(content) do
-          %{^cache_key => modules} ->
-            if all_modules_compiled?(modules) do
-              {:cached, modules}
-            else
-              :generate
-            end
+  Defaults to the per-user cache directory; override with
+  `config :fix_alchemy, :generated_dir`.
+  """
+  @spec generated_dir() :: binary()
+  def generated_dir do
+    case Application.get_env(:fix_alchemy, :generated_dir) do
+      nil ->
+        :user_cache
+        |> :filename.basedir("fix_alchemy")
+        |> IO.chardata_to_string()
+        |> Path.join("generated")
 
-          _ ->
-            :generate
-        end
-
-      {:error, _} ->
-        :generate
+      configured ->
+        configured
     end
   end
 
-  defp all_modules_compiled?(modules) do
-    Enum.all?(modules, fn mod -> Code.ensure_loaded?(mod) end)
+  defp generator_hash do
+    :erlang.md5([
+      __MODULE__.module_info(:md5),
+      FixAlchemy.SpecParser.module_info(:md5)
+    ])
+  end
+
+  defp cache_path, do: Path.join(generated_dir(), @cache_file)
+
+  defp check_cache(cache_key) do
+    with {:ok, content} <- File.read(cache_path()),
+         %{^cache_key => entry} <- decode_cache(content),
+         true <- Enum.all?(entry.files, &File.exists?/1) do
+      if modules_current?(entry) do
+        {:cached, entry.modules}
+      else
+        {:compile, entry}
+      end
+    else
+      _stale_or_missing -> :generate
+    end
+  end
+
+  defp decode_cache(content) do
+    :erlang.binary_to_term(content)
+  rescue
+    ArgumentError -> %{}
+  end
+
+  defp modules_current?(entry) do
+    entry.modules
+    |> Enum.zip(entry.md5s)
+    |> Enum.all?(fn {module, md5} ->
+      :erlang.module_loaded(module) and module.module_info(:md5) == md5
+    end)
   end
 
   defp do_generate(spec_file, cache_key) do
@@ -103,8 +130,9 @@ defmodule FixAlchemy.Generator do
 
     module_prefix = Module.concat([FixAlchemy.Generated, Macro.camelize(spec_name)])
 
-    generated_dir = Path.join([@generated_dir, spec_name])
-    File.mkdir_p!(generated_dir)
+    spec_dir = Path.join(generated_dir(), spec_name)
+
+    File.mkdir_p!(spec_dir)
 
     fields_module = Module.concat(module_prefix, Fields)
     messages_module = Module.concat(module_prefix, Messages)
@@ -114,9 +142,9 @@ defmodule FixAlchemy.Generator do
     groups_source = generate_groups_module(groups_module, spec_data)
     messages_source = generate_messages_module(messages_module, groups_module, spec_data)
 
-    fields_file = Path.join(generated_dir, "fields.ex")
-    groups_file = Path.join(generated_dir, "groups.ex")
-    messages_file = Path.join(generated_dir, "messages.ex")
+    fields_file = Path.join(spec_dir, "fields.ex")
+    groups_file = Path.join(spec_dir, "groups.ex")
+    messages_file = Path.join(spec_dir, "messages.ex")
 
     File.write!(fields_file, fields_source)
     File.write!(groups_file, groups_source)
@@ -129,24 +157,28 @@ defmodule FixAlchemy.Generator do
 
     modules = [fields_module, groups_module, messages_module]
 
-    update_cache(cache_key, modules)
+    entry = %{
+      modules: modules,
+      files: [fields_file, groups_file, messages_file],
+      md5s: Enum.map(modules, & &1.module_info(:md5))
+    }
+
+    update_cache(cache_key, entry)
 
     {:ok, modules}
   end
 
-  defp update_cache(cache_key, modules) do
-    cache_path = Path.join(@generated_dir, @cache_file)
-
+  defp update_cache(cache_key, entry) do
     cache_data =
-      case File.read(cache_path) do
-        {:ok, content} -> :erlang.binary_to_term(content)
-        {:error, _} -> %{}
+      case File.read(cache_path()) do
+        {:ok, content} -> decode_cache(content)
+        {:error, _missing} -> %{}
       end
 
-    updated_cache = Map.put(cache_data, cache_key, modules)
+    updated_cache = Map.put(cache_data, cache_key, entry)
 
-    File.mkdir_p!(Path.dirname(cache_path))
-    File.write!(cache_path, :erlang.term_to_binary(updated_cache))
+    File.mkdir_p!(Path.dirname(cache_path()))
+    File.write!(cache_path(), :erlang.term_to_binary(updated_cache))
   end
 
   defp generate_fields_module(module_name, spec_data) do
@@ -166,6 +198,12 @@ defmodule FixAlchemy.Generator do
       end)
       |> Enum.join("\n")
 
+    data_tag_clauses =
+      spec_data.fields
+      |> Enum.filter(fn {_tag, field} -> data_type?(field) end)
+      |> Enum.map(fn {tag, _field} -> "  def data_tag?(\"#{tag}\"), do: true" end)
+      |> Enum.join("\n")
+
     """
     defmodule #{inspect(module_name)} do
       @moduledoc \"\"\"
@@ -173,13 +211,30 @@ defmodule FixAlchemy.Generator do
       \"\"\"
 
     #{tag_to_name_clauses}
-      def tag_to_name(tag), do: String.to_atom("field_" <> tag)
+      def tag_to_name(tag), do: tag
 
     #{name_to_tag_clauses}
       def name_to_tag(_name), do: nil
+
+    #{data_tag_clauses}
+      def data_tag?(_tag), do: false
+
+    #{field_values_clauses(spec_data)}
+      def field_values(_tag), do: []
     end
     """
   end
+
+  defp field_values_clauses(spec_data) do
+    spec_data.fields
+    |> Enum.filter(fn {_tag, %{enums: enums}} -> enums != [] end)
+    |> Enum.map(fn {tag, %{enums: enums}} ->
+      "  def field_values(\"#{tag}\"), do: #{inspect(enums, limit: :infinity)}"
+    end)
+    |> Enum.join("\n")
+  end
+
+  defp data_type?(%{type: type}), do: type in ["DATA", "XMLDATA"]
 
   defp generate_groups_module(module_name, spec_data) do
     all_group_specs = collect_all_group_specs(spec_data)
@@ -277,8 +332,12 @@ defmodule FixAlchemy.Generator do
       |> Enum.flat_map(fn
         {:group, name, _, nested_structure} ->
           nested_expanded = expand_components(nested_structure, spec_data)
-          {nested_delim, nested_fields, deep_nested} = analyze_group_structure(nested_expanded, spec_data)
+
+          {nested_delim, nested_fields, deep_nested} =
+            analyze_group_structure(nested_expanded, spec_data)
+
           [{field_atom(name), nested_delim, nested_fields, deep_nested}]
+
         _ ->
           []
       end)
@@ -339,6 +398,22 @@ defmodule FixAlchemy.Generator do
       end)
       |> Enum.join("\n")
 
+    data_field_names =
+      spec_data.fields
+      |> Enum.filter(fn {_tag, field} -> data_type?(field) end)
+      |> Enum.map(fn {_tag, %{name: name}} -> name end)
+      |> MapSet.new()
+
+    has_data_fields_clauses =
+      message_data
+      |> Enum.filter(fn {_code, _name, structure} ->
+        structure_has_data_field?(structure, data_field_names, spec_data)
+      end)
+      |> Enum.map(fn {code, _name, _structure} ->
+        "  def has_data_fields?(\"#{code}\"), do: true"
+      end)
+      |> Enum.join("\n")
+
     message_parsers =
       message_data
       |> Enum.map(fn {_code, name, structure} ->
@@ -355,9 +430,36 @@ defmodule FixAlchemy.Generator do
     #{parse_dispatchers}
       def parse(_msg_type, _fields), do: {:error, :unknown_message_type}
 
+    #{defined_clauses(message_data)}
+      def defined?(_msg_type), do: false
+
+    #{has_data_fields_clauses}
+      def has_data_fields?(_msg_type), do: false
+
     #{message_parsers}
     end
     """
+  end
+
+  defp defined_clauses(message_data) do
+    message_data
+    |> Enum.map(fn {code, _name, _structure} -> "  def defined?(\"#{code}\"), do: true" end)
+    |> Enum.join("\n")
+  end
+
+  defp structure_has_data_field?(structure, data_field_names, spec_data) do
+    structure
+    |> expand_components(spec_data)
+    |> Enum.any?(fn
+      {:field, name, _required} ->
+        MapSet.member?(data_field_names, name)
+
+      {:group, _name, _required, nested_structure} ->
+        structure_has_data_field?(nested_structure, data_field_names, spec_data)
+
+      _other ->
+        false
+    end)
   end
 
   defp expand_components(structure, spec_data) do
@@ -380,58 +482,38 @@ defmodule FixAlchemy.Generator do
   defp generate_message_parser_impl(name, structure, _groups_module, spec_data) do
     func_name = name |> Macro.underscore()
 
-    expanded_structure = expand_components(structure, spec_data)
+    group_lines =
+      structure
+      |> expand_components(spec_data)
+      |> Enum.filter(&match?({:group, _, _, _}, &1))
+      |> Enum.map(fn {:group, group_name, _required, group_structure} ->
+        group_atom = group_name |> Macro.underscore() |> String.to_atom()
+        spec_code = generate_inline_group_spec(group_structure, spec_data)
 
-    field_extractions =
-      expanded_structure
-      |> Enum.filter(fn
-        {:field, _, _} -> true
-        _ -> false
+        extraction =
+          "      #{group_atom}: " <>
+            "if(Keyword.has_key?(fields, :#{group_atom}), " <>
+            "do: FixAlchemy.GroupParser.parse(fields, #{spec_code}), else: [])"
+
+        {group_atom, extraction}
       end)
-      |> Enum.map(fn {:field, field_name, _required} ->
-        field_atom = field_name |> Macro.underscore() |> String.to_atom()
-        {field_atom, "      #{field_atom}: Keyword.get(fields, :#{field_atom})"}
-      end)
-      |> Enum.uniq_by(fn {field_atom, _} -> field_atom end)
+      |> Enum.uniq_by(fn {group_atom, _} -> group_atom end)
       |> Enum.map(fn {_, extraction} -> extraction end)
-      |> Enum.join(",\n")
 
-    has_groups =
-      Enum.any?(expanded_structure, fn
-        {:group, _, _, _} -> true
-        _ -> false
-      end)
+    render_parser(func_name, group_lines)
+  end
 
-    group_extractions =
-      if has_groups do
-        expanded_structure
-        |> Enum.filter(fn
-          {:group, _, _, _} -> true
-          _ -> false
-        end)
-        |> Enum.map(fn {:group, group_name, _required, group_structure} ->
-          group_atom = group_name |> Macro.underscore() |> String.to_atom()
-          spec_code = generate_inline_group_spec(group_structure, spec_data)
+  defp render_parser(func_name, []) do
+    "  def parse_#{func_name}(_fields), do: %{}\n"
+  end
 
-          {group_atom,
-           "      #{group_atom}: FixAlchemy.GroupParser.parse(fields, #{spec_code})"}
-        end)
-        |> Enum.uniq_by(fn {group_atom, _} -> group_atom end)
-        |> Enum.map(fn {_, extraction} -> extraction end)
-        |> Enum.join(",\n")
-      else
-        ""
-      end
-
-    all_extractions =
-      [field_extractions, group_extractions]
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join(",\n")
+  defp render_parser(func_name, group_lines) do
+    body = Enum.join(group_lines, ",\n")
 
     """
       def parse_#{func_name}(fields) do
         %{
-    #{all_extractions}
+    #{body}
         }
       end
     """

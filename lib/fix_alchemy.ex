@@ -48,6 +48,8 @@ defmodule FixAlchemy do
     * `:heartbeat_interval` - Heartbeat interval in seconds (default: 30)
     * `:reset_seq_number` - Reset sequence on login (default: "Y")
     * `:user_on_login` - Send username/password in logon message (default: false)
+    * `:connection_id` - Unique ID for Registry naming (default: auto-generated)
+    * `:spec_file` - Path to FIX spec XML file (default: from app config or FIX_SPEC_FILE env var)
 
   ## Examples
 
@@ -60,7 +62,32 @@ defmodule FixAlchemy do
       )
   """
   @spec connect(keyword()) :: GenServer.on_start()
-  defdelegate connect(opts), to: Client, as: :start_link
+  def connect(opts) do
+    opts =
+      if Keyword.has_key?(opts, :connection_id) do
+        opts
+      else
+        Keyword.put(opts, :connection_id, generate_connection_id())
+      end
+
+    connection_id = Keyword.fetch!(opts, :connection_id)
+    session_type = Keyword.get(opts, :session_type, :trading)
+
+    with {:ok, _supervisor} <-
+           DynamicSupervisor.start_child(
+             FixAlchemy.ClientSupervisor,
+             {FixAlchemy.SessionSupervisor, opts}
+           ) do
+      case Registry.lookup(FixAlchemy.Registry, {connection_id, session_type}) do
+        [{pid, _}] -> {:ok, pid}
+        [] -> {:error, :client_not_started}
+      end
+    end
+  end
+
+  defp generate_connection_id do
+    :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
+  end
 
   @doc """
   Disconnect from a FIX server.
@@ -143,7 +170,8 @@ defmodule FixAlchemy do
 
       FixAlchemy.close_position_by_id(conn, "74615492", 1000)
   """
-  @spec close_position_by_id(GenServer.server(), binary(), integer() | nil, keyword()) :: :ok | {:error, term()}
+  @spec close_position_by_id(GenServer.server(), binary(), integer() | nil, keyword()) ::
+          :ok | {:error, term()}
   defdelegate close_position_by_id(conn, position_id, size, opts \\ []), to: Client
 
   @doc """
@@ -276,7 +304,14 @@ defmodule FixAlchemy do
       FixAlchemy.limit_order(conn, "EUR/USD", 1000, :buy, "1.0850")
       FixAlchemy.limit_order(conn, "GBP/USD", 5000, :sell, "1.2650", time_in_force: "3")
   """
-  @spec limit_order(GenServer.server(), binary(), integer(), atom() | binary(), binary(), keyword()) :: :ok
+  @spec limit_order(
+          GenServer.server(),
+          binary(),
+          integer(),
+          atom() | binary(),
+          binary(),
+          keyword()
+        ) :: :ok
   defdelegate limit_order(conn, symbol, size, side, price, opts \\ []), to: Client
 
   @doc """
@@ -287,7 +322,14 @@ defmodule FixAlchemy do
       FixAlchemy.stop_order(conn, "EUR/USD", 1000, :buy, "1.0900")
       FixAlchemy.stop_order(conn, "GBP/USD", 5000, :sell, "1.2600")
   """
-  @spec stop_order(GenServer.server(), binary(), integer(), atom() | binary(), binary(), keyword()) :: :ok
+  @spec stop_order(
+          GenServer.server(),
+          binary(),
+          integer(),
+          atom() | binary(),
+          binary(),
+          keyword()
+        ) :: :ok
   defdelegate stop_order(conn, symbol, size, side, stop_price, opts \\ []), to: Client
 
   @doc """

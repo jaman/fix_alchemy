@@ -31,14 +31,15 @@ defmodule FixAlchemy.TradingBackend do
           name: :host,
           type: :string,
           label: "Host (Trading)",
-          required: true,
-          description: "FIX trading server hostname"
+          required: false,
+          description:
+            "FIX trading server hostname (leave empty for a market-data-only connection)"
         },
         %{
           name: :port,
           type: :integer,
           label: "Port (Trading)",
-          required: true,
+          required: false,
           description: "FIX trading server port"
         },
         %{
@@ -46,7 +47,8 @@ defmodule FixAlchemy.TradingBackend do
           type: :string,
           label: "Host (Market Data)",
           required: false,
-          description: "FIX market data server hostname (leave empty for single session)"
+          description:
+            "FIX market data server hostname (leave empty to share the trading session, or fill only these fields for a market-data-only connection)"
         },
         %{
           name: :port_md,
@@ -78,7 +80,7 @@ defmodule FixAlchemy.TradingBackend do
           name: :sender_comp_id,
           type: :string,
           label: "Sender Comp ID (Trading)",
-          required: true,
+          required: false,
           description: "FIX SenderCompID for trading session"
         },
         %{
@@ -110,11 +112,28 @@ defmodule FixAlchemy.TradingBackend do
           default: 30
         },
         %{
+          name: :tls,
+          type: :boolean,
+          label: "TLS",
+          required: false,
+          default: false,
+          description: "Connect over TLS (verifies the server against the OS trust store)"
+        },
+        %{
+          name: :sequence_recovery,
+          type: :boolean,
+          label: "Sequence Recovery",
+          required: false,
+          default: false,
+          description:
+            "Track inbound MsgSeqNum, request resends on gaps, and replay sent messages on request. Leave off when the session resets sequence numbers on every logon."
+        },
+        %{
           name: :fix_spec_path,
           type: :string,
           label: "FIX Spec Path",
           required: false,
-          description: "Path to FIX XML spec file (e.g., FIXFXCM10.xml)"
+          description: "Path to FIX XML spec file (e.g., FIX44.xml)"
         },
         %{
           name: :two_step_login,
@@ -123,6 +142,56 @@ defmodule FixAlchemy.TradingBackend do
           required: false,
           default: false,
           description: "Send credentials in login message"
+        },
+        %{
+          name: :historical_source,
+          type: :select,
+          label: "Historical Candles",
+          required: false,
+          options: [
+            %{label: "FXCM CandleData (public, delayed)", value: "fxcm_candledata"},
+            %{label: "FXCM fxlite platform (current)", value: "fxcm_fxlite"},
+            %{label: "FIX session (native)", value: "fix_session"},
+            %{label: "Custom module", value: "custom"},
+            %{label: "None", value: "none"}
+          ],
+          description: "Source for chart history; FIX itself carries no historical data"
+        },
+        %{
+          name: :historical_module,
+          type: :string,
+          label: "Historical Module",
+          required: false,
+          description:
+            "Elixir module implementing FixAlchemy.HistoricalCandles (when source is Custom)"
+        },
+        %{
+          name: :fxlite_username,
+          type: :string,
+          label: "fxlite Username",
+          required: false,
+          description: "FXCM platform login for fxlite historical data (defaults to Username)"
+        },
+        %{
+          name: :fxlite_password,
+          type: :password,
+          label: "fxlite Password",
+          required: false,
+          description: "FXCM platform password (defaults to Password)"
+        },
+        %{
+          name: :fxlite_url,
+          type: :string,
+          label: "fxlite Server URL",
+          required: false,
+          description: "Hosts.jsp base URL (default https://www.fxcorporate.com)"
+        },
+        %{
+          name: :fxlite_connection,
+          type: :string,
+          label: "fxlite Connection",
+          required: false,
+          description: "fxlite connection name, e.g. Demo or Real (default Demo)"
         }
       ]
     }
@@ -131,19 +200,83 @@ defmodule FixAlchemy.TradingBackend do
   @doc """
   Start a FIX connection.
 
-  Starts a FIX client process for the given connection ID with the provided configuration.
+  Starts one FIX client per configured session (trading and/or market data)
+  independently: the connection is considered up if at least one session
+  starts, and per-session outcomes are recorded in `FixAlchemy.SessionStatus`.
   """
   def connect(connection_id, config) do
-    require Logger
+    case configured_sessions(config) do
+      [] ->
+        {:error, :no_session_configured}
 
-    base_opts = config
+      sessions ->
+        FixAlchemy.SessionStatus.clear(connection_id)
+        base_opts = build_base_opts(connection_id, config)
 
+        results =
+          Enum.map(sessions, fn session_type ->
+            FixAlchemy.SessionStatus.put(connection_id, session_type, :connecting)
+
+            {session_type,
+             start_session(
+               {connection_id, session_type},
+               session_opts(base_opts, session_type, config)
+             )}
+          end)
+
+        for {session_type, {:error, reason}} <- results do
+          FixAlchemy.SessionStatus.mark_down(connection_id, session_type, reason)
+        end
+
+        started = for {session_type, {:ok, pid}} <- results, do: {session_type, pid}
+
+        case started do
+          [] ->
+            {:error,
+             {:all_sessions_failed, for({type, {:error, reason}} <- results, do: {type, reason})}}
+
+          [{_type, first_pid} | _rest] ->
+            if List.keymember?(started, :trading, 0) do
+              start_position_tracker(connection_id, config)
+            end
+
+            {:ok, first_pid}
+        end
+    end
+  end
+
+  @doc """
+  Derive which FIX sessions a connection config defines.
+
+  A session is configured when its full field group (host, port, and sender
+  comp id) is present and non-blank. Any combination is valid: trading only,
+  market data only, or both; an empty market data group means market data
+  rides the trading session.
+  """
+  @spec configured_sessions(keyword()) :: [:trading | :md]
+  def configured_sessions(config) do
+    trading? =
+      present?(config[:host]) and present?(config[:port]) and present?(config[:sender_comp_id])
+
+    md? =
+      present?(config[:host_md]) and present?(config[:port_md]) and
+        present?(config[:sender_comp_id_md])
+
+    Enum.filter([trading: trading?, md: md?], fn {_type, configured?} -> configured? end)
+    |> Enum.map(&elem(&1, 0))
+  end
+
+  defp present?(nil), do: false
+  defp present?(""), do: false
+  defp present?(_value), do: true
+
+  defp build_base_opts(connection_id, config) do
     base_opts =
-      if Keyword.has_key?(base_opts, :two_step_login) do
-        value = Keyword.get(base_opts, :two_step_login)
-        base_opts |> Keyword.delete(:two_step_login) |> Keyword.put(:user_on_login, not value)
+      if Keyword.has_key?(config, :two_step_login) do
+        value = Keyword.get(config, :two_step_login)
+        config |> Keyword.delete(:two_step_login) |> Keyword.put(:user_on_login, not value)
       else
-        base_opts
+        config
       end
 
     base_opts =
@@ -157,57 +290,42 @@ defmodule FixAlchemy.TradingBackend do
         end
       end
 
-    sender_comp_id_md = Keyword.get(config, :sender_comp_id_md)
-    host_md = Keyword.get(config, :host_md)
-    port_md = Keyword.get(config, :port_md)
+    base_opts
+    |> Keyword.put(:connection_id, connection_id)
+    |> Keyword.put(:pubsub_module, TradeAlchemy.PubSub)
+    |> Keyword.put(:pubsub_topic, "position:#{connection_id}")
+    |> Keyword.delete(:sender_comp_id_md)
+    |> Keyword.delete(:host_md)
+    |> Keyword.delete(:port_md)
+  end
 
-    dual_session =
-      sender_comp_id_md != nil && sender_comp_id_md != "" &&
-        host_md != nil && host_md != "" &&
-        port_md != nil
+  defp session_opts(base_opts, :trading, _config) do
+    Keyword.put(base_opts, :session_type, :trading)
+  end
 
-    base_opts =
-      base_opts
-      |> Keyword.put(:connection_id, connection_id)
-      |> Keyword.put(:pubsub_module, TradeAlchemy.PubSub)
-      |> Keyword.put(:pubsub_topic, "position:#{connection_id}")
-      |> Keyword.delete(:sender_comp_id_md)
-      |> Keyword.delete(:host_md)
-      |> Keyword.delete(:port_md)
-
-    if dual_session do
-      trading_opts = Keyword.put(base_opts, :session_type, :trading)
-
-      md_opts =
-        base_opts
-        |> Keyword.put(:session_type, :md)
-        |> Keyword.put(:sender_comp_id, sender_comp_id_md)
-        |> Keyword.put(:host, host_md)
-        |> Keyword.put(:port, port_md)
-
-      with {:ok, trading_pid} <- start_session({connection_id, :trading}, trading_opts),
-           {:ok, _md_pid} <- start_session({connection_id, :md}, md_opts),
-           {:ok, _tracker_pid} <- start_position_tracker(connection_id, config) do
-        {:ok, trading_pid}
-      end
-    else
-      trading_opts = Keyword.put(base_opts, :session_type, :trading)
-
-      with {:ok, trading_pid} <- start_session({connection_id, :trading}, trading_opts),
-           {:ok, _tracker_pid} <- start_position_tracker(connection_id, config) do
-        {:ok, trading_pid}
-      end
-    end
+  defp session_opts(base_opts, :md, config) do
+    base_opts
+    |> Keyword.put(:session_type, :md)
+    |> Keyword.put(:sender_comp_id, Keyword.get(config, :sender_comp_id_md))
+    |> Keyword.put(:host, Keyword.get(config, :host_md))
+    |> Keyword.put(:port, Keyword.get(config, :port_md))
   end
 
   defp start_session(registry_key, opts) do
     case Registry.lookup(FixAlchemy.Registry, registry_key) do
       [{pid, _}] when is_pid(pid) ->
-        {:error, {:already_started, pid}}
+        {:ok, pid}
 
       [] ->
-        child_spec = {FixAlchemy.Client, opts}
-        DynamicSupervisor.start_child(FixAlchemy.ClientSupervisor, child_spec)
+        child_spec = {FixAlchemy.SessionSupervisor, opts}
+
+        with {:ok, _supervisor} <-
+               DynamicSupervisor.start_child(FixAlchemy.ClientSupervisor, child_spec) do
+          case Registry.lookup(FixAlchemy.Registry, registry_key) do
+            [{pid, _}] -> {:ok, pid}
+            [] -> {:error, :client_not_started}
+          end
+        end
     end
   end
 
@@ -235,23 +353,10 @@ defmodule FixAlchemy.TradingBackend do
   """
   def disconnect(connection_id) do
     require Logger
-    Logger.debug("FixAlchemy: Stopping FIX client for connection: #{connection_id}")
+    Logger.debug("FixAlchemy: Stopping FIX sessions for connection: #{connection_id}")
 
-    case Registry.lookup(FixAlchemy.Registry, {connection_id, :trading}) do
-      [{pid, _}] ->
-        DynamicSupervisor.terminate_child(FixAlchemy.ClientSupervisor, pid)
-
-      [] ->
-        :ok
-    end
-
-    case Registry.lookup(FixAlchemy.Registry, {connection_id, :md}) do
-      [{pid, _}] ->
-        DynamicSupervisor.terminate_child(FixAlchemy.ClientSupervisor, pid)
-
-      [] ->
-        :ok
-    end
+    FixAlchemy.SessionSupervisor.stop(connection_id, :trading)
+    FixAlchemy.SessionSupervisor.stop(connection_id, :md)
 
     case Registry.lookup(FixAlchemy.Registry, {connection_id, :position_tracker}) do
       [{pid, _}] ->
@@ -261,6 +366,7 @@ defmodule FixAlchemy.TradingBackend do
         :ok
     end
 
+    FixAlchemy.SessionStatus.clear(connection_id)
     :ok
   end
 
@@ -281,27 +387,125 @@ defmodule FixAlchemy.TradingBackend do
   end
 
   def send_order(connection_id, order_params) do
+    if order_params[:stop_loss] || order_params[:take_profit] do
+      send_bracket_order(connection_id, order_params)
+    else
+      send_single_order(connection_id, order_params)
+    end
+  end
+
+  @doc """
+  Attach stop loss and/or take profit to an open position.
+  """
+  def attach_protection(connection_id, position, opts) do
+    with_client(connection_id, fn pid ->
+      case FixAlchemy.Client.attach_protection(pid, position, opts) do
+        :ok -> {:ok, position}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  defp send_single_order(connection_id, order_params) do
     with_client(connection_id, fn pid ->
       order_id = "#{order_params.symbol}_#{DateTime.utc_now() |> DateTime.to_unix()}"
 
-      result = FixAlchemy.Client.order(
-        pid,
-        order_params.symbol,
-        order_params.quantity,
-        order_params.side,
-        account: order_params.account,
-        order_id: order_id
-      )
+      result =
+        FixAlchemy.Client.order(
+          pid,
+          order_params.symbol,
+          order_params.quantity,
+          order_params.side,
+          account: order_params.account,
+          order_id: order_id,
+          order_type:
+            FixAlchemy.Capabilities.order_type_code(order_params[:order_type] || :market),
+          time_in_force: FixAlchemy.Capabilities.tif_code(order_params[:tif] || :gtc),
+          price: order_params[:price],
+          stop_price: order_params[:stop_price]
+        )
 
       case result do
         :ok ->
-          {:ok, %{
-            order_id: order_id,
-            status: :pending,
-            filled_quantity: 0.0,
-            average_fill_price: 0.0
-          }}
-        other -> other
+          {:ok,
+           %{
+             order_id: order_id,
+             status: :pending,
+             filled_quantity: 0.0,
+             average_fill_price: 0.0
+           }}
+
+        other ->
+          other
+      end
+    end)
+  end
+
+  defp send_bracket_order(connection_id, order_params) do
+    with_client(connection_id, fn pid ->
+      result =
+        FixAlchemy.Client.bracket_order(
+          pid,
+          order_params.symbol,
+          order_params.quantity,
+          order_params.side,
+          entry_type: order_params[:order_type] || :market,
+          price: order_params[:price],
+          entry_stop: order_params[:stop_price],
+          stop_loss: order_params[:stop_loss],
+          take_profit: order_params[:take_profit],
+          tif: order_params[:tif] || :gtc
+        )
+
+      case result do
+        :ok ->
+          {:ok, %{order_id: nil, status: :pending, filled_quantity: 0.0, average_fill_price: 0.0}}
+
+        other ->
+          other
+      end
+    end)
+  end
+
+  @doc """
+  Trading capabilities derived from the connection's FIX specification.
+  """
+  def get_capabilities(connection_id) do
+    with_client(connection_id, fn pid ->
+      {:ok, FixAlchemy.Client.get_capabilities(pid)}
+    end)
+  end
+
+  @doc """
+  Working orders for the connection, normalized via `FixAlchemy.Orders`.
+  """
+  def get_orders(connection_id) do
+    with_client(connection_id, fn _pid ->
+      {:ok,
+       FixAlchemy.Orders.summarize_all(FixAlchemy.Portfolio.get_orders(connection_id, :trading))}
+    end)
+  end
+
+  @doc """
+  Cancel a working order (35=F).
+  """
+  def cancel_order(connection_id, order_id) do
+    with_client(connection_id, fn pid ->
+      case FixAlchemy.Client.cancel_order(pid, order_id) do
+        :ok -> {:ok, order_id}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  @doc """
+  Amend a working order's price, stop price, or quantity (35=G).
+  """
+  def modify_order(connection_id, order_id, changes) do
+    with_client(connection_id, fn pid ->
+      case FixAlchemy.Client.modify_order(pid, order_id, changes) do
+        :ok -> {:ok, order_id}
+        {:error, reason} -> {:error, reason}
       end
     end)
   end
@@ -389,24 +593,55 @@ defmodule FixAlchemy.TradingBackend do
     end)
   end
 
+  @doc """
+  Return per-session status for a connection.
+
+  Combines process liveness with the last recorded `FixAlchemy.SessionStatus`
+  transition, so a session that died keeps reporting why it went down.
+  """
   def get_status(connection_id) do
-    case Registry.lookup(FixAlchemy.Registry, {connection_id, :trading}) do
-      [{pid, _}] when is_pid(pid) ->
-        alive = Process.alive?(pid)
-
-        if alive do
-          try do
-            state = :sys.get_state(pid, 1000)
-            {:ok, %{pid: pid, alive: true, logged_in: state.logged_in}}
-          rescue
-            _ -> {:ok, %{pid: pid, alive: true, details: "timeout"}}
-          end
-        else
-          {:ok, %{pid: pid, alive: false}}
+    sessions =
+      [:trading, :md]
+      |> Enum.reduce(%{}, fn session_type, acc ->
+        case session_status(connection_id, session_type) do
+          nil -> acc
+          status -> Map.put(acc, session_type, status)
         end
+      end)
 
-      [] ->
-        {:error, :not_found}
+    if sessions == %{} do
+      {:error, :not_found}
+    else
+      {:ok,
+       %{
+         sessions: sessions,
+         alive: Enum.any?(sessions, fn {_type, status} -> status.alive end),
+         logged_in: Enum.any?(sessions, fn {_type, status} -> status.state == :logged_in end)
+       }}
+    end
+  end
+
+  defp session_status(connection_id, session_type) do
+    registered =
+      case Registry.lookup(FixAlchemy.Registry, {connection_id, session_type}) do
+        [{pid, _}] when is_pid(pid) -> Process.alive?(pid)
+        [] -> false
+      end
+
+    stored = FixAlchemy.SessionStatus.get(connection_id, session_type)
+
+    case {registered, stored} do
+      {false, nil} ->
+        nil
+
+      {true, nil} ->
+        %{state: :connected, error: nil, alive: true}
+
+      {true, %{state: state, error: error}} ->
+        %{state: state, error: error, alive: state != :down}
+
+      {false, %{error: error}} ->
+        %{state: :down, error: error, alive: false}
     end
   end
 
@@ -421,6 +656,31 @@ defmodule FixAlchemy.TradingBackend do
     {:ok, []}
   end
 
+  @doc """
+  Fetch historical candles via the connection's configured historical source.
+
+  Callers pass the connection's `backend_config` as `opts[:config]`; the
+  source chain is resolved through `FixAlchemy.HistoricalCandles.resolve/1`
+  and tried in order until one succeeds.
+  """
+  def get_historical_candles(connection_id, symbol, opts) do
+    config = Keyword.get(opts, :config, %{})
+    opts = Keyword.put(opts, :connection_id, connection_id)
+
+    case FixAlchemy.HistoricalCandles.resolve(config) do
+      [] ->
+        {:error, :not_supported}
+
+      modules ->
+        Enum.reduce_while(modules, {:error, :not_supported}, fn module, _last_error ->
+          case module.fetch_candles(symbol, opts) do
+            {:ok, candles} -> {:halt, {:ok, candles}}
+            {:error, reason} -> {:cont, {:error, reason}}
+          end
+        end)
+    end
+  end
+
   defp with_client(connection_id, fun) do
     with_client(connection_id, :trading, fun)
   end
@@ -431,10 +691,16 @@ defmodule FixAlchemy.TradingBackend do
         fun.(pid)
 
       [] when session_type == :md ->
-        with_client(connection_id, :trading, fun)
+        case Registry.lookup(FixAlchemy.Registry, {connection_id, :trading}) do
+          [{pid, _}] when is_pid(pid) -> fun.(pid)
+          [] -> {:error, :not_found}
+        end
 
       [] ->
-        {:error, :not_found}
+        case Registry.lookup(FixAlchemy.Registry, {connection_id, :md}) do
+          [_entry] -> {:error, :no_trading_session}
+          [] -> {:error, :not_found}
+        end
     end
   end
 end

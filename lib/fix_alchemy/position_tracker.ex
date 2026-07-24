@@ -9,12 +9,13 @@ defmodule FixAlchemy.PositionTracker do
   use GenServer
   require Logger
 
+  @compile {:no_warn_undefined, [Phoenix.PubSub, TradeAlchemy.Trading.SubscriptionManager]}
+
   defstruct [
     :connection_id,
     :base_currency,
     positions: %{},
     current_prices: %{},
-    initial_balance: 10_000.0,
     realized_pnl: 0.0
   ]
 
@@ -36,7 +37,6 @@ defmodule FixAlchemy.PositionTracker do
   def init(opts) do
     connection_id = Keyword.fetch!(opts, :connection_id)
     base_currency = Keyword.get(opts, :base_currency, "USD")
-    initial_balance = Keyword.get(opts, :initial_balance, 10_000.0)
 
     if connected?() do
       Phoenix.PubSub.subscribe(TradeAlchemy.PubSub, "position_raw:#{connection_id}")
@@ -45,7 +45,6 @@ defmodule FixAlchemy.PositionTracker do
     state = %__MODULE__{
       connection_id: connection_id,
       base_currency: base_currency,
-      initial_balance: initial_balance,
       positions: %{},
       current_prices: %{},
       realized_pnl: 0.0
@@ -125,13 +124,16 @@ defmodule FixAlchemy.PositionTracker do
       end
     end)
 
-    positions_with_pnl =
-      calculate_all_pnl(positions_map, state.current_prices, state.base_currency)
+    base = account_base(state)
+    currency = currency_of(base, state)
 
-    new_state = %{state | positions: positions_with_pnl}
+    positions_with_pnl =
+      calculate_all_pnl(positions_map, state.current_prices, currency)
+
+    new_state = %{state | positions: positions_with_pnl, base_currency: currency}
 
     broadcast_positions(new_state)
-    broadcast_account_update(new_state)
+    broadcast_account(base, new_state)
 
     {:noreply, new_state}
   end
@@ -144,14 +146,21 @@ defmodule FixAlchemy.PositionTracker do
     }
 
     new_current_prices = Map.put(state.current_prices, symbol, price_data)
+    base = account_base(state)
+    currency = currency_of(base, state)
 
     positions_with_pnl =
-      calculate_all_pnl(state.positions, new_current_prices, state.base_currency)
+      calculate_all_pnl(state.positions, new_current_prices, currency)
 
-    new_state = %{state | positions: positions_with_pnl, current_prices: new_current_prices}
+    new_state = %{
+      state
+      | positions: positions_with_pnl,
+        current_prices: new_current_prices,
+        base_currency: currency
+    }
 
     broadcast_positions(new_state)
-    broadcast_account_update(new_state)
+    broadcast_account(base, new_state)
 
     {:noreply, new_state}
   end
@@ -239,8 +248,7 @@ defmodule FixAlchemy.PositionTracker do
   end
 
   defp calculate_position_pnl(position, current_prices, base_currency) do
-    symbol = position.symbol
-    price_data = Map.get(current_prices, symbol)
+    price_data = Map.get(current_prices, position.symbol)
 
     if price_data && position.entry_price && position.quantity do
       current_price =
@@ -249,68 +257,10 @@ defmodule FixAlchemy.PositionTracker do
           :sell -> price_data.ask
         end
 
-      price_diff =
-        case position.side do
-          :buy -> current_price - position.entry_price
-          :sell -> position.entry_price - current_price
-        end
-
-      pnl =
-        calculate_pnl_in_base_currency(
-          symbol,
-          price_diff,
-          current_price,
-          position.quantity,
-          base_currency,
-          current_prices
-        )
-
-      {pnl, current_price}
+      {FixAlchemy.PnL.position_pnl(position, current_prices, base_currency), current_price}
     else
       {0.0, position.entry_price}
     end
-  end
-
-  defp calculate_pnl_in_base_currency(
-         symbol,
-         price_diff,
-         _current_price,
-         quantity,
-         base_currency,
-         current_prices
-       ) do
-    cond do
-      quote_currency_is_base?(symbol, base_currency) ->
-        price_diff * quantity
-
-      base_currency_is_base?(symbol, base_currency) ->
-        price_diff * quantity
-
-      true ->
-        calculate_cross_pair_pnl(symbol, price_diff, quantity, base_currency, current_prices)
-    end
-  end
-
-  defp calculate_cross_pair_pnl(symbol, price_diff, quantity, base_currency, current_prices) do
-    quote_currency = String.slice(symbol, -3, 3)
-    conversion_pair = "#{base_currency}#{quote_currency}"
-
-    case Map.get(current_prices, conversion_pair) do
-      nil ->
-        0.0
-
-      conversion_price ->
-        pnl_in_quote = price_diff * quantity
-        pnl_in_quote / conversion_price.bid
-    end
-  end
-
-  defp quote_currency_is_base?(symbol, base_currency) do
-    String.ends_with?(symbol, base_currency)
-  end
-
-  defp base_currency_is_base?(symbol, base_currency) do
-    String.starts_with?(symbol, base_currency)
   end
 
   defp parse_float(nil), do: nil
@@ -340,31 +290,43 @@ defmodule FixAlchemy.PositionTracker do
     )
   end
 
-  defp broadcast_account_update(state) do
+  defp account_base(state) do
+    FixAlchemy.Portfolio.get_account_summary(state.connection_id, :trading)
+  end
+
+  defp currency_of(%{currency: currency}, _state) when is_binary(currency), do: currency
+  defp currency_of(_base, state), do: state.base_currency
+
+  defp broadcast_account(nil, _state), do: :ok
+
+  defp broadcast_account(base, state) do
+    Phoenix.PubSub.broadcast(
+      TradeAlchemy.PubSub,
+      "account:#{state.connection_id}",
+      {:account_update, enrich_account_summary(base, state)}
+    )
+  end
+
+  defp enrich_account_summary(base, state) do
     total_unrealized_pnl =
       state.positions
       |> Map.values()
       |> Enum.map(& &1.unrealized_pnl)
       |> Enum.sum()
 
-    balance = state.initial_balance + state.realized_pnl
-    equity = balance + total_unrealized_pnl
+    balance = base.balance
 
-    account_data = %{
+    %{
+      account_id: base.account_id,
       balance: balance,
-      equity: equity,
+      equity: balance + total_unrealized_pnl,
       unrealized_pnl: total_unrealized_pnl,
       realized_pnl: state.realized_pnl,
       total_pnl: state.realized_pnl + total_unrealized_pnl,
-      margin_used: 0.0,
-      margin_available: equity,
+      margin_used: base.margin_used,
+      margin_available: base.margin_available,
+      currency: base.currency,
       base_currency: state.base_currency
     }
-
-    Phoenix.PubSub.broadcast(
-      TradeAlchemy.PubSub,
-      "account:#{state.connection_id}",
-      {:account_update, account_data}
-    )
   end
 end

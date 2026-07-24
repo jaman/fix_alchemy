@@ -1,267 +1,163 @@
-# FIXAlchemy
+# FixAlchemy
 
-High-performance FIX protocol engine for Elixir. Designed as a pluggable backend for trading platforms like TradeAlchemy.
+A FIX protocol engine for Elixir. Frame, route, and (only when you ask) decode
+FIX messages, with the session layer — logon, heartbeats, liveness,
+reconnects, and optional sequence recovery — handled for you.
+
+It's built for the BEAM's strengths: each session is a supervised process, so
+one connection crashing never touches another, and N sessions genuinely run on
+N cores. Messages are parsed the cheap way by default — you route on message
+type and decode only the ones you handle — which keeps the hot path fast on a
+busy feed.
 
 ## Features
 
-- **Ultra-fast binary pattern matching parser** (0.5 μs per message)
-- **16x faster** than traditional string-based parsing
-- **Any FIX version support** (FIX.4.4, FIX.4.2, FIX.T.1, FIX.5.0SP2, etc.)
-- **GenServer client** managing connection lifecycle
-- **Automatic heartbeat management**
-- **Session management** (login, reconnect, sequence numbers)
-- **Market data subscriptions**
-- **Order management**
-- Clean, documented API
+- **Minimal-parse by default.** Framing and message-type routing cost a
+  fraction of a full field decode. You opt into full decoding per message.
+- **Spec-driven.** Point it at a FIX spec XML file (`FIX44.xml`,
+  `FIXFXCM10.xml`, …) and it generates the field/message/group parsers for that
+  dialect. Any begin string is supported, including `FIXT.1.1` for FIX 5.x.
+- **Complete session layer.** Logon, heartbeats, TestRequest liveness probes,
+  dead-connection detection, and reconnect with backoff — no configuration
+  required.
+- **Opt-in correctness knobs** that stay off the hot path when disabled:
+  checksum validation, and full sequence recovery (gap detection,
+  ResendRequest, SequenceReset, message replay).
+- **TLS** for venues that require it.
+- **One process per session**, supervised, with market-data and portfolio
+  state handled off the socket process so a bad message can't stall the feed.
 
 ## Installation
 
-Add `fix_alchemy` to your list of dependencies in `mix.exs`:
+Add it as a dependency (from git until published to Hex):
 
 ```elixir
 def deps do
   [
-    {:fix_alchemy, "~> 0.1.0"}
+    {:fix_alchemy, github: "your-org/fix_alchemy"}
   ]
 end
 ```
 
-## Quick Start
+FixAlchemy needs a FIX specification XML file. Point to it globally:
 
 ```elixir
-# Connect to a FIX server
-{:ok, client} = FixAlchemy.connect(
-  host: "fixdemo.fxcorporate.com",
-  port: 9043,
-  username: "demo_user",
-  sender_comp_id: "CLIENT1",
-  target_sub_id: "DEMO"
-)
-
-# Subscribe to market data
-FixAlchemy.subscribe_market_data(client, ["EUR/USD", "GBP/USD", "USD/JPY"])
-
-# Get current market data for an instrument
-instrument_data = FixAlchemy.get_instrument(client, "EUR/USD")
-
-# Send a market order
-FixAlchemy.order(client, "EUR/USD", 1000, :buy)
-
-# Get account information
-account = FixAlchemy.get_account(client)
-
-# Request available instruments
-FixAlchemy.request_instruments(client)
-instruments = FixAlchemy.list_instruments(client)
-
-# Disconnect
-FixAlchemy.disconnect(client)
+# config/config.exs
+config :fix_alchemy, spec_file: "priv/specs/FIXFXCM10.xml"
 ```
 
-## Backend Architecture
+or pass `spec_file:` per connection.
 
-FIXAlchemy implements the `TradingBackend` behavior, providing a standardized interface for trading platforms. This allows your application to swap between different broker protocols (FIX, REST, WebSocket) without changing application code.
-
-### Using the Backend Interface
+## Quick start
 
 ```elixir
-# Connect using the backend adapter
-{:ok, conn} = TradingBackend.FIXAdapter.connect(
-  host: "fixdemo.fxcorporate.com",
-  port: 9043,
-  username: "demo_user",
-  sender_comp_id: "CLIENT1",
-  spec_file: "FIXFXCM10.xml"
-)
+{:ok, conn} =
+  FixAlchemy.connect(
+    host: "fixdemo.example.com",
+    port: 9043,
+    username: "demo",
+    sender_comp_id: "CLIENT1",
+    target_comp_id: "SERVER",
+    spec_file: "priv/specs/FIXFXCM10.xml"
+  )
 
-# All operations return consistent {:ok, result} | {:error, reason} tuples
-{:ok, order_id} = TradingBackend.FIXAdapter.market_order(conn, "EUR/USD", 1000, :buy)
-{:ok, positions} = TradingBackend.FIXAdapter.get_positions(conn)
-{:ok, summary} = TradingBackend.FIXAdapter.get_account_summary(conn)
+# Market data
+FixAlchemy.subscribe_market_data(conn, ["EUR/USD", "GBP/USD"])
+FixAlchemy.get_instrument(conn, "EUR/USD")
+#=> %{bid: "1.0828", ask: "1.0829", ...}
+
+# Orders
+FixAlchemy.order(conn, "EUR/USD", 1000, :buy)
+FixAlchemy.limit_order(conn, "GBP/USD", 5000, :sell, "1.2650")
+FixAlchemy.stop_order(conn, "USD/JPY", 2000, :buy, "158.40")
+FixAlchemy.cancel_order(conn, order_id)
+
+# Account & positions
+FixAlchemy.get_account_summary(conn)
+FixAlchemy.get_positions(conn)
+FixAlchemy.get_orders(conn)
+
+FixAlchemy.disconnect(conn)
 ```
 
-### Multi-Backend Support
-
-The `TradingBackend` behavior enables connecting to multiple brokers simultaneously:
+Anything the built-in helpers don't cover, send yourself:
 
 ```elixir
-# Connect to different brokers
-{:ok, fxcm} = TradingBackend.FIXAdapter.connect(fxcm_opts)
-{:ok, oanda} = TradingBackend.OandaAdapter.connect(oanda_opts)  # Future
-
-# Execute on specific backends
-TradingBackend.FIXAdapter.market_order(fxcm, "EUR/USD", 1000, :buy)
-TradingBackend.OandaAdapter.market_order(oanda, "EUR/USD", 1000, :buy)
+FixAlchemy.send_message(conn, {"D", [{55, "EUR/USD"}, {54, "1"}, {38, "1000"}]})
 ```
 
-### Implementing Custom Backends
+## Connection options
 
-To add support for a new broker protocol, implement the `TradingBackend` behavior:
+| Option | Default | Description |
+|---|---|---|
+| `:host` / `:port` | — | Server address (required) |
+| `:username` / `:sender_comp_id` | — | Session identity (required) |
+| `:target_comp_id` | `"FXCM"` | Counterparty CompID |
+| `:target_sub_id` | — | TargetSubID, when the venue needs one |
+| `:password` | — | Sent in logon when `:user_on_login` is set |
+| `:spec_file` | app config | Path to the FIX spec XML |
+| `:heartbeat_interval` | `30` | Seconds |
+| `:reset_seq_number` | `"Y"` | Reset sequence numbers on each logon |
+| `:tls` | `false` | Connect over TLS (verifies against the OS trust store) |
+| `:validate_checksum` | `false` | Drop inbound messages that fail their checksum |
+| `:sequence_recovery` | `false` | Full inbound/outbound sequence recovery (see below) |
 
-```elixir
-defmodule TradingBackend.MyBrokerAdapter do
-  @behaviour TradingBackend
+## Sequence recovery
 
-  @impl true
-  def connect(opts), do: # Your implementation
-
-  @impl true
-  def market_order(conn, instrument, size, side, opts), do: # Your implementation
-
-  # ... implement all required callbacks
-end
-```
-
-See `TradingBackend` module documentation for the complete behavior specification.
-
-## FIX Specification Configuration
-
-FIXAlchemy uses XML spec files to dynamically load field and message type definitions. This allows support for any FIX version and broker-specific extensions.
-
-### Providing a Spec File
-
-You can configure the FIX spec file in three ways (in order of precedence):
-
-#### 1. Per-Connection Override
-
-```elixir
-{:ok, client} = FixAlchemy.connect(
-  spec_file: "/path/to/FIXFXCM10.xml",  # Connection-specific spec
-  host: "fixdemo.fxcorporate.com",
-  port: 9043,
-  username: "demo_user",
-  sender_comp_id: "CLIENT1"
-)
-```
-
-#### 2. Application Configuration
-
-In `config/config.exs` or `config/runtime.exs`:
-
-```elixir
-config :fix_alchemy, spec_file: "/path/to/FIXFXCM10.xml"
-```
-
-#### 3. Environment Variable
-
-```bash
-export FIX_SPEC_FILE=/path/to/FIXFXCM10.xml
-mix run
-```
-
-### Multiple Simultaneous Specs
-
-FIXAlchemy supports multiple connections with different FIX specs simultaneously. Each connection creates its own namespaced ETS tables based on the spec file hash, allowing:
-
-- Connection A using `FIXFXCM10.xml` (FXCM-specific fields)
-- Connection B using `FIX44.xml` (standard FIX 4.4)
-- Connection C using `FIX50SP2.xml` (FIX 5.0 SP2)
-
-All running in the same application without conflicts.
-
-### Spec File Format
-
-FIXAlchemy parses standard FIX XML specification files with the following structure:
-
-```xml
-<fix major="4" minor="4">
-  <messages>
-    <message name="Logon" msgtype="A" msgcat="admin">
-      <field name="..." required="Y/N" />
-    </message>
-  </messages>
-  <fields>
-    <field number="1" name="Account" type="STRING" />
-    <field number="35" name="MsgType" type="STRING">
-      <value enum="A" description="LOGON" />
-      <value enum="0" description="HEARTBEAT" />
-    </field>
-  </fields>
-</fix>
-```
-
-## Configuration Options
+Most FX/CFD venues reset sequence numbers on every logon, so the default
+(`reset_seq_number: "Y"`) is all you need. For counterparties that expect
+gap-fill recovery instead, turn it on:
 
 ```elixir
 FixAlchemy.connect(
-  # Required
-  host: "fixdemo.fxcorporate.com",        # Server hostname
-  port: 9043,                              # Server port
-  username: "demo_user",                   # FIX username
-  sender_comp_id: "CLIENT1",               # Sender component ID
-
-  # Optional
-  spec_file: "/path/to/spec.xml",          # FIX spec file (see above for precedence)
-  password: "secret",                      # FIX password
-  target_sub_id: "DEMO",                   # Target sub ID
-  target_comp_id: "FXCM",                  # Target component (default: "FXCM")
-  fix_version: "FIX.4.4",                  # FIX version (default: "FIX.4.4")
-  heartbeat_interval: 30,                  # Heartbeat interval in seconds (default: 30)
-  reset_seq_number: "Y",                   # Reset sequence on login (default: "Y")
-  user_on_login: false                     # Send credentials in logon (default: false)
+  # ...
+  reset_seq_number: "N",
+  sequence_recovery: true
 )
 ```
 
+With recovery enabled, FixAlchemy tracks inbound `MsgSeqNum`, requests resends
+on a gap (queuing later messages until the gap fills so your handlers never see
+them out of order), answers inbound `ResendRequest`s by replaying stored
+messages with `PossDupFlag` (gap-filling admin messages), and honours
+`SequenceReset`. Sent messages are kept in a `FixAlchemy.MessageStore`
+(in-memory by default; implement the behaviour for durable storage).
+
 ## Architecture
 
-FIXAlchemy is composed of three main components:
+Each connection is a small supervision tree:
 
-### FixAlchemy.SpecParser
-
-XML specification parser:
-- Parses FIX spec XML files at initialization
-- Extracts field definitions (tag → name mappings)
-- Extracts message type definitions (code → name mappings)
-- Populates namespaced ETS tables per spec file
-- Supports multiple simultaneous specs via hash-based table naming
-- Built on Erlang's `:xmerl` for zero external dependencies
-
-### FixAlchemy.Parser
-
-Ultra-fast binary pattern matching parser:
-- **0.5 μs per message** (500 nanoseconds)
-- **16x faster** than string-based parsing
-- Zero-copy binary operations with compiler-optimized dispatch
-- Supports any FIX version (optimized for common FIX.4.4)
-- Field and message type lookups via spec-specific ETS tables
-- Optional full message processing to structured maps with atom keys
-- Handles TCP stream fragmentation (partial messages, multiple messages in buffer)
-
-### FixAlchemy.Client
-
-GenServer managing FIX session lifecycle:
-- TCP connection management
-- Automatic login and heartbeat
-- Message routing and handling
-- Market data subscription management
-- Order submission
-- Per-connection spec file support
-
-## Usage as a Backend
-
-FIXAlchemy is designed to implement the `TradingBackend` protocol for integration with platforms like TradeAlchemy. The clean API allows it to be swapped with other backends (Oanda, Interactive Brokers, etc.) without changing application code.
-
-## Development
-
-```bash
-# Get dependencies
-mix deps.get
-
-# Run tests
-mix test
-
-# Generate documentation
-mix docs
-
-# Format code
-mix format
+```
+SessionSupervisor
+├── Client        # the TCP socket: framing, logon, liveness, reconnect, sending
+├── MarketData    # instrument/quote state, off the socket process
+└── Portfolio     # positions, orders, account state, off the socket process
 ```
 
-## Testing with Live Servers
+The `Client` frames the byte stream and routes each message by type; market
+data and trading messages are handed to their own processes, so decoding work
+and any decode failure are isolated from the socket loop. `FixAlchemy.Parser`
+does the framing and, on demand, full field decoding via modules generated from
+your spec.
 
-See `SimpleFIX.livemd` in the project root for a reference implementation with live examples connecting to FXCM demo servers.
+## Performance
+
+Single core, parsing FIX 4.4 messages (your hardware will differ):
+
+- **Framing** (find and slice a complete message): ~2M msg/s
+- **Frame + route** on message type (the default hot path): ~1.2M msg/s
+- **Full field decode** into a structured map: ~130–150k msg/s
+
+Full decode is the expensive step, so FixAlchemy skips it unless a handler
+needs it. Because sessions are independent processes, aggregate throughput
+scales with core count.
+
+## Testing
+
+```
+mix test
+```
 
 ## License
 
 MIT
-

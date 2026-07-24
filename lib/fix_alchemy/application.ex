@@ -7,6 +7,7 @@ defmodule FixAlchemy.Application do
   def start(_type, _args) do
     children = [
       {Registry, keys: :unique, name: FixAlchemy.Registry},
+      FixAlchemy.SessionStatus,
       {DynamicSupervisor, strategy: :one_for_one, name: FixAlchemy.ClientSupervisor}
     ]
 

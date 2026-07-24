@@ -1,12 +1,11 @@
 defmodule FixAlchemy.SpecParser do
   @moduledoc """
-  Parses FIX protocol specification XML files with DETS-backed caching.
+  Parses FIX protocol specification XML files into structured data.
 
-  Extracts field definitions, message type mappings, and group definitions from
-  FIX spec XML files (e.g., FIXFXCM10.xml) and populates ETS tables for runtime
-  lookups.
-
-  Parsed specs are cached in DETS to avoid reparsing on subsequent runs.
+  Extracts field definitions, message type mappings, and component/group
+  definitions from FIX spec XML files (e.g., FIX44.xml).
+  `FixAlchemy.Generator` consumes this data to generate and cache compiled
+  parser modules.
 
   ## Supported XML Structure
 
@@ -34,14 +33,8 @@ defmodule FixAlchemy.SpecParser do
 
   ## Examples
 
-      iex> SpecParser.parse_and_populate("FIXFXCM10.xml")
-      123456789  # spec_hash for ETS table lookups
+      iex> {:ok, spec_data} = SpecParser.parse_spec_file("FIX44.xml")
   """
-
-  require Logger
-
-  @dets_table :fix_spec_cache
-  @dets_file ~c"fix_spec_cache.dets"
 
   @type spec_data :: %{
           version: %{major: binary(), minor: binary()},
@@ -80,118 +73,6 @@ defmodule FixAlchemy.SpecParser do
      }}
   rescue
     e -> {:error, e}
-  end
-
-  @doc """
-  Parse a FIX spec file and populate ETS tables with DETS caching.
-
-  Checks DETS cache first. Only parses XML if file is not cached or has been
-  modified since last parse.
-
-  Creates namespaced ETS tables for the spec and returns a hash for table lookups.
-
-  ## Parameters
-    * `spec_file` - Path to FIX spec XML file
-
-  ## Returns
-    * `spec_hash` - Integer hash used to identify this spec's ETS tables
-
-  ## Raises
-    * Raises if parsing fails
-  """
-  @spec parse_and_populate(binary()) :: integer()
-  def parse_and_populate(spec_file) do
-    ensure_dets_open()
-
-    abs_path = Path.expand(spec_file)
-    file_stat = File.stat!(abs_path)
-    mtime = file_stat.mtime
-
-    cache_key = {abs_path, mtime}
-
-    spec_data =
-      case :dets.lookup(@dets_table, cache_key) do
-        [{^cache_key, cached_spec}] ->
-          #        Logger.debug("Using cached FIX spec for #{Path.basename(spec_file)}")
-          cached_spec
-
-        [] ->
-          #        Logger.info("Parsing FIX spec #{Path.basename(spec_file)}")
-          case parse_spec_file(abs_path) do
-            {:ok, spec_data} ->
-              :dets.insert(@dets_table, {cache_key, spec_data})
-              spec_data
-
-            {:error, reason} ->
-              raise "Failed to parse FIX spec '#{spec_file}': #{inspect(reason)}"
-          end
-      end
-
-    populate_ets_tables(spec_data, spec_file)
-  end
-
-  defp ensure_dets_open do
-    case :dets.info(@dets_table) do
-      :undefined ->
-        {:ok, @dets_table} = :dets.open_file(@dets_table, file: @dets_file, type: :set)
-        :ok
-
-      _ ->
-        :ok
-    end
-  end
-
-  @doc """
-  Close the DETS cache table.
-
-  Called on application shutdown to ensure data is persisted.
-  """
-  def close_cache do
-    case :dets.info(@dets_table) do
-      :undefined -> :ok
-      _ -> :dets.close(@dets_table)
-    end
-  end
-
-  @doc """
-  Populate ETS tables with parsed spec data.
-
-  Creates two ETS tables with spec-specific names:
-  - `:fix_message_types_<spec_hash>` - Message type code → atom name
-  - `:fix_fields_<spec_hash>` - Field tag → atom name
-
-  ## Parameters
-    * `spec_data` - Parsed spec data from `parse_spec_file/1`
-    * `spec_file` - Original spec file path (used for hash)
-
-  ## Returns
-    * `spec_hash` - Integer hash identifying this spec's tables
-  """
-  @spec populate_ets_tables(spec_data(), binary()) :: integer()
-  def populate_ets_tables(spec_data, spec_file) do
-    spec_hash = :erlang.phash2(spec_file)
-
-    :ets.new(:"fix_message_types_#{spec_hash}", [:set, :public, :named_table])
-    :ets.new(:"fix_fields_#{spec_hash}", [:set, :public, :named_table])
-    :ets.new(:"fix_message_structures_#{spec_hash}", [:set, :public, :named_table])
-    :ets.new(:"fix_components_#{spec_hash}", [:set, :public, :named_table])
-
-    Enum.each(spec_data.message_types, fn {code, %{name: name, structure: structure}} ->
-      atom_name = name |> Macro.underscore() |> String.to_atom()
-      :ets.insert(:"fix_message_types_#{spec_hash}", {code, atom_name})
-      :ets.insert(:"fix_message_structures_#{spec_hash}", {code, structure})
-    end)
-
-    Enum.each(spec_data.fields, fn {tag, %{name: name}} ->
-      atom_name = name |> Macro.underscore() |> String.to_atom()
-      :ets.insert(:"fix_fields_#{spec_hash}", {tag, atom_name})
-    end)
-
-    Enum.each(spec_data.components, fn {comp_name, structure} ->
-      :ets.insert(:"fix_components_#{spec_hash}", {comp_name, structure})
-    end)
-
-    spec_hash
   end
 
   # Extract FIX version from root element

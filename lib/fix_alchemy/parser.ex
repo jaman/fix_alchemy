@@ -1,38 +1,41 @@
 defmodule FixAlchemy.Parser do
   @moduledoc """
-  Ultra-fast FIX protocol parser using binary pattern matching.
+  FIX protocol framing and decoding built on binary pattern matching.
 
-  Uses direct binary pattern matching for instant message extraction without
-  any string operations or loops. Achieves 0.5 microseconds per message -
-  16x faster than traditional string-based parsing.
-
-  ## Performance
-
-  - **16x faster** than string-based parsing without cache
-  - **0.5 μs per message** (500 nanoseconds)
-  - Zero-copy binary operations
-  - Compiler-optimized pattern dispatch
+  `parse/2` extracts complete messages from a TCP buffer using the declared
+  BodyLength (tag 9), returning each message as a zero-copy sub-binary of the
+  original wire bytes. Framing is verified against the checksum trailer
+  position: a message whose BodyLength does not land on `10=` is treated as
+  garbled and skipped, resynchronizing on the next `8=FIX` header, per the FIX
+  session protocol's garbled-message rule.
 
   ## FIX Version Support
 
-  Supports any FIX version (e.g., FIX.4.4, FIX.4.2, FIX.T.1, FIX.5.0SP2).
-  Optimized for the common case (3-character versions like "4.4") with
-  flexible fallback for other version formats.
+  Any begin string starting with `FIX` is accepted: `FIX.4.x`, `FIXT.1.1`
+  (the wire begin string for FIX 5.0+), and vendor variants.
+
+  ## Limits
+
+  BodyLength is accepted up to 10 digits, capped at 100MB per message.
+  Anything beyond that is treated as garbled data.
 
   ## Examples
 
       iex> FixAlchemy.Parser.init()
       iex> {buffer, messages} = FixAlchemy.Parser.parse(data)
-      iex> message_map = FixAlchemy.Parser.process_message(Enum.at(messages, 0))
-      iex> FixAlchemy.Parser.cleanup()
+      iex> message_map = FixAlchemy.Parser.process_message(Enum.at(messages, 0), spec_name)
   """
 
   @soh <<1>>
+  @trailer_size 7
+  @max_header_scan 20
+  @max_body_digits 10
+  @max_body_length 100_000_000
 
   @doc """
-  Initialize ETS tables for parser operation from a FIX spec file.
+  Initialize generated parser modules from a FIX spec file.
 
-  Parses the FIX specification XML file and creates spec-specific ETS tables
+  Parses the FIX specification XML file and generates spec-specific modules
   for field and message type lookups.
 
   ## Options
@@ -40,21 +43,21 @@ defmodule FixAlchemy.Parser do
       Application config `:fix_alchemy, :spec_file`. Required.
 
   ## Returns
-    * `spec_hash` - Integer hash identifying this spec's ETS tables
+    * `{spec_name, modules}` - Spec name for lookups and generated modules
 
   ## Raises
     * Raises if no spec file is configured or if parsing fails
 
   ## Examples
 
-      iex> spec_hash = FixAlchemy.Parser.init(spec_file: "FIXFXCM10.xml")
-      iex> # Use spec_hash for lookups
+      iex> {spec_name, modules} = FixAlchemy.Parser.init(spec_file: "FIX44.xml")
   """
   @spec init(keyword()) :: {binary(), [module()]}
   def init(opts \\ []) do
     spec_file =
       opts[:spec_file] ||
         Application.get_env(:fix_alchemy, :spec_file) ||
+        System.get_env("FIX_SPEC_FILE") ||
         raise """
         FIX spec file required. Configure via:
         1. Option: Parser.init(spec_file: "path/to/spec.xml")
@@ -75,13 +78,10 @@ defmodule FixAlchemy.Parser do
   @doc """
   Parse FIX message data from a buffer.
 
-  Returns a tuple of {remaining_buffer, [complete_messages]}.
-
-  Messages are returned as raw binaries. Use process_message/2 to convert
-  to keyword lists with field name lookups.
-
-  ## Options
-    * `:validate_checksum` - Validate message checksums (default: false)
+  Returns a tuple of `{remaining_buffer, [complete_messages]}`. Messages are
+  returned as raw binaries, byte-identical to the wire data. Garbled data is
+  skipped. Use `process_message/2` to decode a message and `checksum_valid?/1`
+  to validate one.
 
   ## Examples
 
@@ -93,132 +93,49 @@ defmodule FixAlchemy.Parser do
     extract_messages(data, [])
   end
 
-  # Extract all complete messages from buffer
-  defp extract_messages(data, acc) do
-    case parse_one(data) do
-      {:ok, message, remaining} ->
-        extract_messages(remaining, [message | acc])
+  @doc """
+  Validate a framed FIX message against its checksum trailer.
 
-      {:incomplete, buffer} ->
-        {buffer, Enum.reverse(acc)}
+  The checksum is the byte sum modulo 256 of every byte before the `10=`
+  trailer, per the FIX specification.
+  """
+  @spec checksum_valid?(binary()) :: boolean()
+  def checksum_valid?(message) when byte_size(message) > @trailer_size do
+    body_size = byte_size(message) - @trailer_size
 
-      {:error, _reason} ->
-        # Invalid data, return what we have
-        {data, Enum.reverse(acc)}
-    end
-  end
-
-  # Binary pattern matching for instant message extraction
-  # Optimized for common case (3-character version like "4.4") with fallback for others
-
-  # Common case: 3-character version (e.g., "4.4"), 1-digit body length
-  defp parse_one(<<"8=FIX.", _v::binary-size(3), @soh, "9=", len::binary-size(1), @soh, rest::binary>> = data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  # Common case: 3-character version, 2-digit body length
-  defp parse_one(<<"8=FIX.", _v::binary-size(3), @soh, "9=", len::binary-size(2), @soh, rest::binary>> = data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  # Common case: 3-character version, 3-digit body length
-  defp parse_one(<<"8=FIX.", _v::binary-size(3), @soh, "9=", len::binary-size(3), @soh, rest::binary>> = data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  # Common case: 3-character version, 4-digit body length
-  defp parse_one(<<"8=FIX.", _v::binary-size(3), @soh, "9=", len::binary-size(4), @soh, rest::binary>> = data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  # Common case: 3-character version, 5-digit body length
-  defp parse_one(<<"8=FIX.", _v::binary-size(3), @soh, "9=", len::binary-size(5), @soh, rest::binary>> = data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  # Fallback: Other version lengths (5 or 7 characters like "T.1.0" or "5.0SP2")
-  defp parse_one(<<"8=FIX.", rest::binary>> = data) when byte_size(rest) >= 8 do
-    # Find the "9=" position (should be close to start, after version + SOH)
-    pattern = <<@soh, "9=">>
-    case :binary.match(rest, pattern) do
-      {pos, len} when pos <= 10 ->
-        # Skip to after "9=" and extract body length field
-        skip_bytes = pos + len
-        <<_skip::binary-size(skip_bytes), length_field::binary>> = rest
-        extract_body_length(length_field, data)
+    case message do
+      <<body::binary-size(body_size), "10=", d2, d1, d0, @soh>>
+      when d2 in ?0..?9 and d1 in ?0..?9 and d0 in ?0..?9 ->
+        rem(byte_sum(body), 256) == (d2 - ?0) * 100 + (d1 - ?0) * 10 + (d0 - ?0)
 
       _ ->
-        {:incomplete, data}
+        false
     end
   end
 
-  defp parse_one(data) when byte_size(data) < 12 do
-    {:incomplete, data}
-  end
+  def checksum_valid?(_message), do: false
 
-  defp parse_one(data) do
-    case :binary.match(data, "8=FIX.") do
-      {pos, _len} when pos > 0 ->
-        # Found valid message start, skip junk and try again
-        <<_junk::binary-size(pos), rest::binary>> = data
-        parse_one(rest)
+  @doc """
+  Split a raw FIX message into `{tag, value}` string pairs.
 
-      {0, _len} ->
-        # This shouldn't happen - would have matched earlier patterns
-        {:error, :invalid_fix_header}
+  Tolerant of malformed segments: chunks without a `=` are skipped. Intended
+  for fast handlers that read a few raw tags without full spec decoding.
 
-      :nomatch ->
-        # No valid FIX message found - likely incomplete
-        {:incomplete, data}
-    end
-  end
+  ## Examples
 
-  # Helper for fallback path: extract body length (1-5 digits)
-  defp extract_body_length(<<len::binary-size(1), @soh, rest::binary>>, data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  defp extract_body_length(<<len::binary-size(2), @soh, rest::binary>>, data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  defp extract_body_length(<<len::binary-size(3), @soh, rest::binary>>, data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  defp extract_body_length(<<len::binary-size(4), @soh, rest::binary>>, data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  defp extract_body_length(<<len::binary-size(5), @soh, rest::binary>>, data) do
-    extract_message_body(String.to_integer(len), rest, data)
-  end
-
-  defp extract_body_length(_data, original) do
-    {:incomplete, original}
-  end
-
-  # Extract complete message based on body length
-  defp extract_message_body(body_length, rest, original_data) do
-    # Body length field specifies bytes from after "9=XXX<SOH>" to before "10=XXX<SOH>"
-    # We need body + checksum trailer (10=XXX<SOH> = 7 bytes)
-    total_needed = body_length + 7
-
-    if byte_size(rest) >= total_needed do
-      <<body_and_checksum::binary-size(total_needed), remaining::binary>> = rest
-
-      # Extract FIX version from original data (e.g., "FIX.4.4")
-      <<"8=", fix_version::binary>> = original_data
-      [version_str, _] = :binary.split(fix_version, @soh)
-
-      # Reconstruct complete message
-      len_str = Integer.to_string(body_length)
-      complete_message = "8=#{version_str}#{@soh}9=#{len_str}#{@soh}#{body_and_checksum}"
-
-      {:ok, complete_message, remaining}
-    else
-      {:incomplete, original_data}
-    end
+      iex> FixAlchemy.Parser.split_fields("55=EUR/USD" <> <<1>> <> "270=1.0828" <> <<1>>)
+      [{"55", "EUR/USD"}, {"270", "1.0828"}]
+  """
+  @spec split_fields(binary()) :: [{binary(), binary()}]
+  def split_fields(message) do
+    message
+    |> String.split(@soh, trim: true)
+    |> Enum.flat_map(fn field ->
+      case String.split(field, "=", parts: 2) do
+        [tag, value] -> [{tag, value}]
+        _ -> []
+      end
+    end)
   end
 
   @doc """
@@ -263,20 +180,19 @@ defmodule FixAlchemy.Parser do
   - Message structure parsing (Messages module)
   - Repeating group handling (Groups module)
 
+  Unknown tags are kept under their tag string (e.g. `"9999"`), known tags
+  under their spec-derived atom name.
+
   ## Parameters
     * `message` - Raw FIX message binary
-    * `spec_name` - Spec name from init/1 (e.g., "fixfxcm10")
-
-  ## Returns
-    Map with parsed message data according to spec structure
+    * `spec_name` - Spec name from init/1 (e.g., "fix44")
 
   ## Examples
 
-      iex> Parser.process_message(msg, "fixfxcm10")
+      iex> Parser.process_message(msg, "fix44")
       %{
         raw: <<...>>,
         msg_type: "X",
-        message_type: :market_data_incremental_refresh,
         symbol: "EUR/USD",
         no_md_entries: [
           %{md_entry_type: "0", md_entry_px: "1.0828"},
@@ -291,11 +207,8 @@ defmodule FixAlchemy.Parser do
 
     fields =
       message
-      |> String.splitter(@soh, trim: true)
-      |> Enum.map(fn field ->
-        [tag, value] = String.split(field, "=", parts: 2)
-        {fields_module.tag_to_name(tag), value}
-      end)
+      |> split_message_fields(fields_module)
+      |> Enum.map(fn {tag, value} -> {fields_module.tag_to_name(tag), value} end)
 
     msg_type = Keyword.get(fields, :msg_type)
     all_fields = Map.new([{:raw, message}, {:msg_type, msg_type} | fields])
@@ -306,6 +219,198 @@ defmodule FixAlchemy.Parser do
 
       parsed_data ->
         Map.merge(all_fields, parsed_data)
+    end
+  end
+
+  @doc """
+  Calculate checksum for a FIX message body.
+
+  Sums raw bytes modulo 256 and returns a 3-digit zero-padded string.
+  """
+  @spec calculate_checksum(binary()) :: binary()
+  def calculate_checksum(msg) do
+    msg
+    |> byte_sum()
+    |> rem(256)
+    |> Integer.to_string()
+    |> String.pad_leading(3, "0")
+  end
+
+  defp byte_sum(binary), do: byte_sum(binary, 0)
+
+  defp byte_sum(<<a, b, c, d, e, f, g, h, rest::binary>>, acc),
+    do: byte_sum(rest, acc + a + b + c + d + e + f + g + h)
+
+  defp byte_sum(<<a, rest::binary>>, acc), do: byte_sum(rest, acc + a)
+  defp byte_sum(<<>>, acc), do: acc
+
+  @doc """
+  Cleanup is no longer needed with generated modules.
+
+  Generated modules are compiled .beam files that persist across sessions.
+  This function is kept for backward compatibility but does nothing.
+  """
+  @spec cleanup(term()) :: :ok
+  def cleanup(_spec_name_or_nil \\ nil), do: :ok
+
+  defp extract_messages(data, acc) do
+    case parse_one(data) do
+      {:ok, message, remaining} ->
+        extract_messages(remaining, [message | acc])
+
+      {:skip, remaining} ->
+        extract_messages(remaining, acc)
+
+      {:incomplete, buffer} ->
+        {buffer, Enum.reverse(acc)}
+    end
+  end
+
+  defp parse_one(<<"8=FIX", _::binary>> = data) do
+    case find_body_length(data) do
+      {:ok, header_size, body_length} -> slice_message(data, header_size, body_length)
+      :incomplete -> {:incomplete, data}
+      :garbled -> resync(data)
+    end
+  end
+
+  defp parse_one(data), do: resync(data)
+
+  defp find_body_length(data) do
+    scan_limit = min(byte_size(data), @max_header_scan)
+
+    case :binary.match(data, <<@soh, "9=">>, scope: {0, scan_limit}) do
+      {pos, 3} -> scan_body_digits(data, pos + 3, pos + 3, 0)
+      :nomatch when byte_size(data) < @max_header_scan -> :incomplete
+      :nomatch -> :garbled
+    end
+  end
+
+  defp scan_body_digits(_data, start, pos, _acc) when pos - start > @max_body_digits do
+    :garbled
+  end
+
+  defp scan_body_digits(data, start, pos, acc) do
+    case data do
+      <<_::binary-size(pos), @soh, _::binary>> when pos > start ->
+        if acc <= @max_body_length, do: {:ok, pos + 1, acc}, else: :garbled
+
+      <<_::binary-size(pos), digit, _::binary>> when digit in ?0..?9 ->
+        scan_body_digits(data, start, pos + 1, acc * 10 + (digit - ?0))
+
+      <<_::binary-size(pos)>> ->
+        :incomplete
+
+      _ ->
+        :garbled
+    end
+  end
+
+  defp slice_message(data, header_size, body_length) do
+    total = header_size + body_length + @trailer_size
+
+    cond do
+      byte_size(data) < total ->
+        {:incomplete, data}
+
+      trailer_at?(data, total) ->
+        {:ok, binary_part(data, 0, total), binary_part(data, total, byte_size(data) - total)}
+
+      true ->
+        resync(data)
+    end
+  end
+
+  defp trailer_at?(data, total) do
+    binary_part(data, total - @trailer_size, 3) == "10=" and
+      binary_part(data, total - 1, 1) == @soh
+  end
+
+  defp resync(<<>>), do: {:incomplete, <<>>}
+
+  defp resync(<<_, rest::binary>> = data) do
+    case :binary.match(rest, "8=FIX") do
+      {pos, _len} ->
+        {:skip, binary_part(rest, pos, byte_size(rest) - pos)}
+
+      :nomatch ->
+        {:incomplete, header_prefix_tail(data)}
+    end
+  end
+
+  defp header_prefix_tail(data) do
+    size = byte_size(data)
+
+    Enum.find_value(min(size, 4)..1//-1, <<>>, fn keep ->
+      tail = binary_part(data, size - keep, keep)
+      if String.starts_with?("8=FIX", tail), do: tail
+    end)
+  end
+
+  defp split_message_fields(message, fields_module) do
+    case strict_split(message, fields_module) do
+      {:ok, pairs} -> pairs
+      :needs_data_aware -> data_aware_split(message, fields_module, nil, [])
+    end
+  end
+
+  defp strict_split(message, fields_module) do
+    message
+    |> String.split(@soh, trim: true)
+    |> strict_pairs(fields_module, [])
+  end
+
+  defp strict_pairs([], _fields_module, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp strict_pairs([segment | rest], fields_module, acc) do
+    case :binary.split(segment, "=") do
+      [tag, value] ->
+        if fields_module.data_tag?(tag) do
+          :needs_data_aware
+        else
+          strict_pairs(rest, fields_module, [{tag, value} | acc])
+        end
+
+      [_no_equals] ->
+        :needs_data_aware
+    end
+  end
+
+  defp data_aware_split(<<>>, _fields_module, _previous_value, acc), do: Enum.reverse(acc)
+
+  defp data_aware_split(bin, fields_module, previous_value, acc) do
+    {segment, rest} =
+      case :binary.split(bin, @soh) do
+        [segment, rest] -> {segment, rest}
+        [segment] -> {segment, <<>>}
+      end
+
+    case :binary.split(segment, "=") do
+      [tag, inline_value] ->
+        if fields_module.data_tag?(tag) do
+          case slice_data_value(bin, byte_size(tag) + 1, previous_value) do
+            {:ok, value, remaining} ->
+              data_aware_split(remaining, fields_module, value, [{tag, value} | acc])
+
+            :error ->
+              data_aware_split(rest, fields_module, inline_value, [{tag, inline_value} | acc])
+          end
+        else
+          data_aware_split(rest, fields_module, inline_value, [{tag, inline_value} | acc])
+        end
+
+      [_no_equals] ->
+        data_aware_split(rest, fields_module, nil, acc)
+    end
+  end
+
+  defp slice_data_value(bin, value_offset, previous_value) do
+    with {length, ""} when length >= 0 <- Integer.parse(previous_value || ""),
+         <<_::binary-size(value_offset), value::binary-size(length), @soh, remaining::binary>> <-
+           bin do
+      {:ok, value, remaining}
+    else
+      _no_declared_length -> :error
     end
   end
 
@@ -320,37 +425,4 @@ defmodule FixAlchemy.Parser do
     |> Macro.camelize()
     |> then(&Module.concat([FixAlchemy.Generated, &1, Messages]))
   end
-
-  @doc """
-  Calculate checksum for a FIX message body.
-
-  Returns a 3-digit zero-padded string.
-  """
-  @spec calculate_checksum(binary()) :: binary()
-  def calculate_checksum(msg) do
-    sum =
-      msg
-      |> String.to_charlist()
-      |> Enum.sum()
-      |> rem(256)
-
-    String.pad_leading("#{sum}", 3, "0")
-  end
-
-  @doc """
-  Cleanup is no longer needed with generated modules.
-
-  Generated modules are compiled .beam files that persist across sessions.
-  This function is kept for backward compatibility but does nothing.
-
-  ## Examples
-
-      iex> Parser.cleanup(spec_hash)
-      :ok
-
-      iex> Parser.cleanup()
-      :ok
-  """
-  @spec cleanup(integer() | nil) :: :ok
-  def cleanup(_spec_name_or_nil \\ nil), do: :ok
 end

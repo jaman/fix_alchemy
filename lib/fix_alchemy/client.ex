@@ -1,12 +1,22 @@
 defmodule FixAlchemy.Client do
   @moduledoc """
-  GenServer-based FIX protocol client for establishing and managing FIX sessions.
+  GenServer-based FIX protocol session client.
 
-  Handles connection lifecycle, login, heartbeat management, and message routing.
+  Owns the TCP socket for one FIX session: framing, logon, liveness
+  (heartbeats, TestRequest probes, dead-connection detection), reconnects,
+  and outbound message construction. Application messages are only partially
+  processed here — the message type is extracted and the raw message is routed
+  to the process responsible for it: market data to `FixAlchemy.MarketData`,
+  trading state to `FixAlchemy.Portfolio`. Session-level messages (logon,
+  logout, heartbeats, rejects) are handled in place.
+
+  Start sessions through `FixAlchemy.SessionSupervisor`, which supervises this
+  client alongside its handler processes.
 
   ## Examples
 
-      {:ok, client} = FixAlchemy.Client.start_link(
+      {:ok, session} = FixAlchemy.SessionSupervisor.start_link(
+        connection_id: "fxcm_demo",
         host: "fixdemo.fxcorporate.com",
         port: 9043,
         username: "demo_user",
@@ -20,17 +30,16 @@ defmodule FixAlchemy.Client do
   use GenServer
   require Logger
 
-  def child_spec(opts) do
-    %{
-      id: __MODULE__,
-      start: {__MODULE__, :start_link, [opts]},
-      restart: :temporary
-    }
-  end
-
+  alias FixAlchemy.MarketData
   alias FixAlchemy.Parser
+  alias FixAlchemy.Portfolio
+  alias FixAlchemy.Sequence
+  alias FixAlchemy.SessionStatus
 
-  use FixAlchemy.FixHelpers
+  @max_reconnect_attempts 5
+  @max_reconnect_delay_ms 30_000
+  @admin_msg_types ["0", "1", "2", "3", "4", "5", "A"]
+  @rebuilt_header_tags ["8", "9", "35", "34", "49", "52", "56", "57", "10", "43", "122"]
 
   @enforce_keys [:host, :port, :username, :sender_comp_id]
   defstruct [
@@ -43,16 +52,16 @@ defmodule FixAlchemy.Client do
     :sender_comp_id,
     :target_sub_id,
     :socket,
-    :seq,
+    :sequence,
+    :store,
     :account,
-    :collateral,
     :buffer,
     :last_received,
-    :instruments,
+    :last_sent,
+    :test_request_pending,
+    :liveness_timer,
     :spec_name,
     :spec_modules,
-    :positions,
-    :orders,
     :pubsub_module,
     :pubsub_topic,
     fix_version: "FIX.4.4",
@@ -61,8 +70,15 @@ defmodule FixAlchemy.Client do
     target_comp_id: "FXCM",
     process_name: "",
     user_on_login: false,
+    validate_checksum: false,
+    tls: false,
+    tls_opts: [],
+    sequence_recovery: false,
+    message_store: FixAlchemy.MessageStore.Memory,
+    message_store_opts: [],
+    react: &FixAlchemy.Session.Fxcm.react/3,
     logged_in: false,
-    market_data_updates: 0,
+    reconnect_attempts: 0,
     rejected_message_types: MapSet.new(),
     pending_subscriptions: []
   ]
@@ -70,10 +86,11 @@ defmodule FixAlchemy.Client do
   @type t :: %__MODULE__{}
 
   @doc """
-  Start a FIX client connection.
+  Start a FIX client session.
 
   ## Options
 
+    * `:connection_id` - Unique connection identifier (required)
     * `:host` - Server hostname (required)
     * `:port` - Server port (required)
     * `:username` - FIX username (required)
@@ -85,7 +102,18 @@ defmodule FixAlchemy.Client do
     * `:heartbeat_interval` - Heartbeat interval in seconds (default: 30)
     * `:reset_seq_number` - Reset sequence on login (default: "Y")
     * `:user_on_login` - Send username/password in logon message (default: false)
-    * `:process_name` - Process name for registration (default: sender_comp_id)
+    * `:validate_checksum` - Drop inbound messages with bad checksums (default: false)
+    * `:sequence_recovery` - Track inbound MsgSeqNum, request resends on gaps,
+      answer inbound ResendRequests, and honour SequenceReset (default: false).
+      Sessions that reset sequence numbers on every logon do not need this;
+      enable it to recover messages missed across a disconnect.
+    * `:message_store` - `FixAlchemy.MessageStore` implementation used to replay
+      sent messages (default: `FixAlchemy.MessageStore.Memory`)
+    * `:message_store_opts` - Options passed to the store's `new/1`
+    * `:tls` - Connect over TLS (default: false)
+    * `:tls_opts` - Extra `:ssl.tls_client_option()` entries merged over the
+      defaults (verify_peer against the OS trust store, SNI from `:host`)
+    * `:process_name` - Name used as Logger source metadata (default: "")
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -96,784 +124,18 @@ defmodule FixAlchemy.Client do
   end
 
   @doc """
-  Stop a FIX client connection gracefully.
+  Stop a FIX session, including its handler processes.
+
+  Sends a Logout (35=5) before closing when the session is logged in.
   """
-  @spec stop(GenServer.server()) :: :ok
+  @spec stop(GenServer.server() | binary()) :: :ok
   def stop(connection_id) when is_binary(connection_id) do
-    case Registry.lookup(FixAlchemy.Registry, connection_id) do
-      [{pid, _}] -> GenServer.stop(pid)
-      [] -> :ok
-    end
+    FixAlchemy.SessionSupervisor.stop(connection_id, :trading)
   end
 
   def stop(pid) when is_pid(pid) do
-    GenServer.stop(pid)
-  end
-
-  @impl true
-  def init(opts) do
-    {spec_name, spec_modules} = Parser.init(opts)
-
-    host = Keyword.get(opts, :host) |> to_charlist()
-    port = Keyword.get(opts, :port)
-
-    seq_counter = :atomics.new(1, signed: false)
-    :atomics.put(seq_counter, 1, 1)
-    seq_fn = fn ->
-      :atomics.add_get(seq_counter, 1, 1) - 1
-    end
-
-    struct_opts = Keyword.drop(opts, [:spec_file])
-
-    case :gen_tcp.connect(host, port, [:binary, active: :once]) do
-      {:ok, socket} ->
-        session_type = Keyword.get(opts, :session_type, :trading)
-
-        base_state = struct!(__MODULE__, struct_opts)
-
-        state = %{
-          base_state
-          | buffer: <<>>,
-            socket: socket,
-            seq: seq_fn,
-            session_type: session_type,
-            spec_name: spec_name,
-            spec_modules: spec_modules,
-            last_received: System.system_time(:second),
-            logged_in: false,
-            instruments: %{},
-            positions: %{},
-            orders: %{},
-            market_data_updates: 0
-        }
-
-        Logger.info("TCP connected to #{opts[:host]}:#{opts[:port]} [#{session_type}]",
-          source: state.process_name
-        )
-
-        send(self(), :login)
-        {:ok, state}
-
-      {:error, reason} ->
-        Logger.error("Failed to connect: #{inspect(reason)}")
-        {:stop, {:connection_failed, reason}}
-    end
-  end
-
-  @impl true
-  def terminate(_reason, state) do
-    if state.socket do
-      :gen_tcp.close(state.socket)
-    end
-
-    :ok
-  end
-
-  @impl true
-  def handle_info(:login, %{user_on_login: false} = state) do
-    Logger.info("Logging in", source: state.process_name)
-
-    send_message(state, "A", [
-      {98, 0},
-      {108, state.heartbeat_interval},
-      {141, state.reset_seq_number}
-    ])
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_info(:login, %{user_on_login: true} = state) do
-    Logger.info("Logging in with credentials", source: state.process_name)
-
-    send_message(state, "A", [
-      {98, 0},
-      {108, state.heartbeat_interval},
-      {141, state.reset_seq_number},
-      {553, state.username},
-      {554, state.password}
-    ])
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_info({:tcp, socket, msg}, state) do
-    raw_data = state.buffer <> msg
-    {buff, messages} = Parser.parse(raw_data)
-
-    state =
-      Enum.reduce(messages, state, fn raw_msg, state ->
-        msg_type = Parser.extract_msg_type(raw_msg)
-        handle_typed_message(msg_type, raw_msg, state)
-      end)
-
-    state = %{state | buffer: buff}
-    :inet.setopts(socket, active: :once)
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_info({:tcp_closed, _socket}, state) do
-    Logger.error("Connection closed", source: state.process_name)
-    {:stop, :tcp_closed, %{state | socket: nil}}
-  end
-
-  @impl true
-  def handle_info({:tcp_error, _socket, reason}, state) do
-    Logger.error("TCP error: #{inspect(reason)}", source: state.process_name)
-    {:stop, {:tcp_error, reason}, %{state | socket: nil}}
-  end
-
-  @impl true
-  def handle_info(:heartbeat, state) do
-    current_time = System.system_time(:second)
-
-    if current_time - state.last_received > state.heartbeat_interval do
-      send_heartbeat(state)
-    end
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_info(:logout, state) do
-    send_message(state, "5", [])
-    :gen_tcp.close(state.socket)
-    {:stop, :normal, state}
-  end
-
-  @impl true
-  def handle_info(:refresh_positions, state) do
-    GenServer.cast(self(), :request_positions)
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_info(_info, state) do
-    {:noreply, state}
-  end
-
-  defp decode(raw_msg, state), do: Parser.process_message(raw_msg, state.spec_name)
-
-  defp handle_typed_message("A", _raw_msg, %{user_on_login: false} = state) do
-    Logger.info("Logon accepted, sending UserRequest", source: state.process_name)
-
-    send_message(state, "BE", [
-      {553, state.username},
-      {554, state.password},
-      {923, "1"},
-      {924, "1"}
-    ])
-
-    %{state | last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("A", _raw_msg, %{user_on_login: true} = state) do
-    complete_login("Logon accepted", state)
-  end
-
-  defp handle_typed_message("BF", _raw_msg, state) do
-    complete_login("User request acknowledged", state)
-  end
-
-  defp handle_typed_message("BG", raw_msg, state) do
-    Logger.info("Collateral report received - fully logged in", source: state.process_name)
-    msg = decode(raw_msg, state)
-    collateral = Map.delete(msg, :raw)
-
-    Logger.info("Requesting positions and orders", source: state.process_name)
-
-    pos_req_id = "pos_#{System.system_time(:millisecond)}"
-    today = DateTime.utc_now() |> DateTime.to_date() |> Date.to_iso8601(:basic)
-
-    send_message(state, "AN", [
-      {710, pos_req_id},
-      {724, "0"},
-      {263, "1"},
-      {1, state.account},
-      {60, timestamp()},
-      {581, "1"},
-      {715, today}
-    ])
-
-    ord_req_id = "orders_#{System.system_time(:millisecond)}"
-
-    send_message(state, "AF", [
-      {584, ord_req_id},
-      {585, "7"}
-    ])
-
-    state
-    |> Map.put(:logged_in, true)
-    |> Map.put(:collateral, collateral)
-    |> Map.put(:last_received, System.system_time(:second))
-    |> process_pending_subscriptions()
-  end
-
-  defp handle_typed_message("BA", raw_msg, state) do
-    Logger.info("CollateralReport (BA) received", source: state.process_name)
-    msg = decode(raw_msg, state)
-
-    account = Map.get(msg, :account)
-    collateral = Map.delete(msg, :raw)
-
-    %{
-      state
-      | last_received: System.system_time(:second),
-        account: account,
-        collateral: collateral
-    }
-  end
-
-  defp handle_typed_message("y", raw_msg, state) do
-    msg = decode(raw_msg, state)
-
-    instruments =
-      extract_instruments_from_msg(msg)
-      |> Enum.into(%{}, fn {k, _v} -> {k, %{}} end)
-
-    %{state | instruments: instruments, last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("h", _raw_msg, state) do
-    Logger.debug("Trading session status received", source: state.process_name)
-    %{state | last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("W", _raw_msg, state) do
-    %{state | last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message(hb, _raw_msg, state) when hb in ["0", "1"] do
-    send_heartbeat(state)
-    %{state | last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("3", raw_msg, state) do
-    msg = decode(raw_msg, state)
-    ref_msg_type = Map.get(msg, :ref_msg_type)
-    ref_seq_num = Map.get(msg, :ref_seq_num)
-    text = Map.get(msg, :text)
-    session_reject_reason = Map.get(msg, :session_reject_reason)
-
-    Logger.error(
-      "Message rejected by server: type=#{ref_msg_type}, seq=#{ref_seq_num}, reason=#{text} (code: #{session_reject_reason})",
-      source: state.process_name
-    )
-
-    new_state =
-      if session_reject_reason == "1" and ref_msg_type do
-        Logger.warning("Message type #{ref_msg_type} not supported by server, will not retry",
-          source: state.process_name
-        )
-
-        %{state | rejected_message_types: MapSet.put(state.rejected_message_types, ref_msg_type)}
-      else
-        state
-      end
-
-    %{new_state | last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("X", raw_msg, state) do
-    fields = split_raw_fields(raw_msg)
-
-    data =
-      Enum.reduce(fields, {%{sym: "", date: "", time: "", bid: "", ask: ""}, nil}, fn
-        {"55", symbol}, {acc, ctx} -> {%{acc | sym: symbol}, ctx}
-        {"272", date}, {acc, ctx} -> {%{acc | date: date}, ctx}
-        {"273", time}, {acc, ctx} -> {%{acc | time: time}, ctx}
-        {"269", "0"}, {acc, _} -> {acc, :bid}
-        {"269", "1"}, {acc, _} -> {acc, :ask}
-        {"270", price}, {acc, :bid} -> {%{acc | bid: price}, nil}
-        {"270", price}, {acc, :ask} -> {%{acc | ask: price}, nil}
-        _, acc_ctx -> acc_ctx
-      end)
-      |> elem(0)
-
-    instruments = Map.put(state.instruments, data.sym, data)
-
-    maybe_broadcast(state.pubsub_module, "instruments:#{state.connection_id}:#{data.sym}",
-      {:market_data_update, state.connection_id, data.sym, data}
-    )
-
-    %{state | instruments: instruments, last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("8", raw_msg, state) do
-    msg = decode(raw_msg, state)
-    order = Map.delete(msg, :raw)
-    order_id = Map.get(msg, :cl_ord_id) || Map.get(msg, :order_id)
-    ord_status = Map.get(msg, :ord_status)
-    exec_type = Map.get(msg, :exec_type)
-    symbol = Map.get(msg, :symbol)
-    leaves_qty = Map.get(msg, :leaves_qty, "0")
-
-    is_active_order = leaves_qty != "0" && ord_status not in ["2", "4", "7", "8", "C"]
-
-    orders =
-      if order_id do
-        if is_active_order,
-          do: Map.put(state.orders, order_id, order),
-          else: Map.delete(state.orders, order_id)
-      else
-        state.orders
-      end
-
-    mass_status_req_id = Map.get(msg, :mass_status_req_id)
-    is_status_report = exec_type == "I" || mass_status_req_id != nil
-
-    positions =
-      if symbol && ord_status in ["1", "2"] && !is_status_report do
-        side = Map.get(msg, :side)
-        cum_qty = Map.get(msg, :cum_qty) || Map.get(msg, :last_qty) || "0"
-        avg_px = Map.get(msg, :avg_px) || Map.get(msg, :last_px)
-
-        fxcm_pos_id = Map.get(msg, :fxcm_pos_id)
-        position_id = fxcm_pos_id || "#{symbol}_#{if side == "1", do: "long", else: "short"}"
-
-        fxcm_ord_type = Map.get(msg, :fxcm_ord_type)
-        current_position = Map.get(state.positions, position_id)
-
-        remaining_qty =
-          if current_position && fxcm_ord_type == "CM" do
-            case {Integer.parse(Map.get(current_position, :size, "0")), Integer.parse(cum_qty)} do
-              {{current, _}, {closed, _}} -> "#{max(0, current - closed)}"
-              _ -> "0"
-            end
-          else
-            cum_qty
-          end
-
-        Logger.info(
-          "ExecutionReport: symbol=#{symbol}, status=#{ord_status}, type=#{exec_type}, pos_id=#{position_id}, qty=#{cum_qty}, remaining=#{remaining_qty}, side=#{side}",
-          source: state.process_name
-        )
-
-        if remaining_qty == "0" do
-          Logger.info("Position closed via ExecutionReport: #{position_id}",
-            source: state.process_name
-          )
-
-          Map.delete(state.positions, position_id)
-        else
-          pos_side = if side == "1", do: :buy, else: :sell
-
-          updated_pos = %{
-            symbol: symbol,
-            size: remaining_qty,
-            side: pos_side,
-            avg_price: avg_px,
-            position_id: position_id,
-            order_id: order_id,
-            last_update: DateTime.utc_now(),
-            data: order
-          }
-
-          Logger.info(
-            "Position updated: #{position_id} #{symbol} #{pos_side} #{remaining_qty} @ #{avg_px}. Total: #{map_size(state.positions) + 1}",
-            source: state.process_name
-          )
-
-          Map.put(state.positions, position_id, updated_pos)
-        end
-      else
-        state.positions
-      end
-
-    if positions != state.positions do
-      maybe_broadcast(state.pubsub_module, "position_raw:#{state.connection_id}",
-        {:position_update, positions}
-      )
-    end
-
-    %{state | orders: orders, positions: positions, last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("9", raw_msg, state) do
-    msg = decode(raw_msg, state)
-    cl_ord_id = Map.get(msg, :cl_ord_id)
-    orig_cl_ord_id = Map.get(msg, :orig_cl_ord_id)
-    cxl_rej_reason = Map.get(msg, :cxl_rej_reason)
-    text = Map.get(msg, :text)
-
-    Logger.warning(
-      "OrderCancelReject: order=#{orig_cl_ord_id || cl_ord_id}, reason=#{cxl_rej_reason}, text='#{text}'",
-      source: state.process_name
-    )
-
-    %{state | last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("j", raw_msg, state) do
-    msg = decode(raw_msg, state)
-    ref_seq_num = Map.get(msg, :ref_seq_num)
-    ref_msg_type = Map.get(msg, :ref_msg_type)
-    business_reject_reason = Map.get(msg, :business_reject_reason)
-    text = Map.get(msg, :text)
-
-    Logger.error(
-      "BusinessMessageReject: seq=#{ref_seq_num}, type=#{ref_msg_type}, reason=#{business_reject_reason}, text='#{text}'",
-      source: state.process_name
-    )
-
-    %{state | last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("AO", raw_msg, state) do
-    msg = decode(raw_msg, state)
-    text = Map.get(msg, :text)
-    tot_num_reports = Map.get(msg, :tot_num_reports, "0")
-
-    Logger.debug("RequestForPositionsAck received: #{tot_num_reports} positions, text='#{text}'",
-      source: state.process_name
-    )
-
-    %{state | last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message("AP", raw_msg, state) do
-    fields = split_raw_fields(raw_msg)
-    field_map = Map.new(fields)
-
-    symbol = Map.get(field_map, "55")
-    pos_id = Map.get(field_map, "9041") || Map.get(field_map, "721")
-    long_qty = Map.get(field_map, "704")
-    short_qty = Map.get(field_map, "705")
-
-    msg = decode(raw_msg, state)
-    position = Map.delete(msg, :raw)
-    close_cl_ord_id = Map.get(msg, :fxcm_close_cl_ord_id)
-    pos_req_type = Map.get(msg, :pos_req_type)
-
-    qty = long_qty || short_qty || "0"
-    side = if long_qty, do: :buy, else: :sell
-
-    Logger.info(
-      "PositionReport: symbol=#{symbol}, pos_id=#{pos_id}, #{side} #{qty}, req_type=#{inspect(pos_req_type)}",
-      source: state.process_name
-    )
-
-    close_pnl = Map.get(msg, :fxcm_pos_close_pnl)
-
-    positions =
-      cond do
-        !pos_id ->
-          Logger.warning("PositionReport missing pos_id, not storing", source: state.process_name)
-          state.positions
-
-        close_cl_ord_id || close_pnl ->
-          Logger.info("Position closed via PositionReport (close indicators present): #{pos_id}",
-            source: state.process_name
-          )
-
-          Map.delete(state.positions, pos_id)
-
-        pos_req_type == "1" ->
-          Logger.debug("Skipping trade report (not a position snapshot): #{pos_id}",
-            source: state.process_name
-          )
-
-          state.positions
-
-        qty == "0" ->
-          Logger.info("Position closed via PositionReport (qty=0): #{pos_id}",
-            source: state.process_name
-          )
-
-          Map.delete(state.positions, pos_id)
-
-        true ->
-          pos_data = %{
-            symbol: symbol,
-            size: qty,
-            side: side,
-            avg_price: Map.get(msg, :settlement_price) || Map.get(msg, :settl_price),
-            unrealized_pl: Map.get(msg, :settl_curr_amt),
-            position_id: pos_id,
-            order_id: Map.get(msg, :order_id),
-            last_update: DateTime.utc_now(),
-            data: position
-          }
-
-          Map.put(state.positions, pos_id, pos_data)
-      end
-
-    if positions != state.positions do
-      maybe_broadcast(state.pubsub_module, "position_raw:#{state.connection_id}",
-        {:position_update, positions}
-      )
-    end
-
-    %{state | positions: positions, last_received: System.system_time(:second)}
-  end
-
-  defp handle_typed_message(msg_type, _raw_msg, state) do
-    Logger.warning("Unhandled message type '#{msg_type}'", source: state.process_name)
-    %{state | last_received: System.system_time(:second)}
-  end
-
-  defp complete_login(log_prefix, state) do
-    cond do
-      MapSet.member?(state.rejected_message_types, "BB") ->
-        Logger.info("#{log_prefix}, CollateralReport unsupported - marking as logged in",
-          source: state.process_name
-        )
-
-        mark_logged_in(state)
-
-      state.account && state.account != "" ->
-        Logger.info("#{log_prefix}, using configured account: #{state.account}",
-          source: state.process_name
-        )
-
-        mark_logged_in(state)
-
-      true ->
-        Logger.info("#{log_prefix}, requesting collateral report", source: state.process_name)
-        send_message(state, "BB", [{263, "1"}, {909, "3"}])
-        %{state | last_received: System.system_time(:second)}
-    end
-  end
-
-  defp mark_logged_in(state) do
-    state
-    |> Map.put(:logged_in, true)
-    |> Map.put(:last_received, System.system_time(:second))
-    |> process_pending_subscriptions()
-  end
-
-  defp split_raw_fields(raw_msg) do
-    raw_msg
-    |> String.split(<<1>>, trim: true)
-    |> Enum.flat_map(fn field ->
-      case String.split(field, "=", parts: 2) do
-        [tag, value] -> [{tag, value}]
-        _ -> []
-      end
-    end)
-  end
-
-  defp extract_instruments_from_msg(msg) do
-    case Map.get(msg, :symbol) do
-      nil -> %{}
-      symbol -> %{symbol => []}
-    end
-  end
-
-  defp send_message(state, msg_type, fields) do
-    if MapSet.member?(state.rejected_message_types, msg_type) do
-      Logger.debug("Skipping send of #{msg_type} - message type rejected by server",
-        source: state.process_name
-      )
-
-      :ok
-    else
-      msg =
-        ([
-           {35, msg_type},
-           {34, state.seq.()},
-           {49, state.sender_comp_id},
-           {52, timestamp()},
-           {56, state.target_comp_id},
-           {57, state.target_sub_id}
-         ] ++ fields)
-        |> Enum.map(fn {tag, value} -> "#{tag}=#{value}" end)
-        |> Enum.join(<<1>>)
-
-      msg = <<1>> <> msg
-      length = byte_size(msg)
-      msg = "8=#{state.fix_version}" <> <<1>> <> "9=#{length}" <> msg <> <<1>>
-
-      checksum = Parser.calculate_checksum(msg)
-      full_msg = msg <> "10=#{checksum}" <> <<1>>
-
-      :gen_tcp.send(state.socket, full_msg)
-    end
-  end
-
-  defp send_heartbeat(state) do
-    send_message(state, "0", [])
-    state
-  end
-
-  defp timestamp do
-    <<ret::binary-size(21), _::binary>> =
-      DateTime.utc_now()
-      |> Calendar.strftime("%Y%m%d-%H:%M:%S.%f")
-
-    ret
-  end
-
-  defp process_pending_subscriptions(%{pending_subscriptions: []} = state), do: state
-
-  defp process_pending_subscriptions(state) do
-    Logger.info("Processing #{length(state.pending_subscriptions)} pending subscriptions",
-      source: state.process_name
-    )
-
-    send_market_data_request(state, state.pending_subscriptions)
-    %{state | pending_subscriptions: []}
-  end
-
-  defp send_market_data_request(state, instruments) do
-    no_symbols = length(instruments)
-    symbols = Enum.map(instruments, &{55, &1})
-
-    send_message(
-      state,
-      "V",
-      [
-        {262, "md_#{no_symbols}"},
-        {263, "1"},
-        {264, "1"},
-        {265, "1"},
-        {267, "2"},
-        {269, "0"},
-        {269, "1"},
-        {146, "#{no_symbols}"}
-      ] ++ symbols
-    )
-  end
-
-  @impl true
-  def handle_cast({:subscribe_market_data, instruments, pubsub_module, pubsub_topic}, state) do
-    new_state = %{state | pubsub_module: pubsub_module, pubsub_topic: pubsub_topic}
-
-    if state.logged_in do
-      send_market_data_request(new_state, instruments)
-      {:noreply, new_state}
-    else
-      Logger.warning("Cannot subscribe to market data - not logged in yet, adding to pending list",
-        source: state.process_name
-      )
-
-      pending = new_state.pending_subscriptions ++ instruments
-      {:noreply, %{new_state | pending_subscriptions: pending}}
-    end
-  end
-
-  @impl true
-  def handle_cast({:unsubscribe_market_data, instruments}, state) do
-    Enum.each(instruments, fn instrument ->
-      send_message(state, "V", [
-        {262, "md_#{instrument}"},
-        {263, "2"},
-        {264, "1"},
-        {265, "1"},
-        {267, "2"},
-        {269, "0"},
-        {269, "1"},
-        {146, "1"},
-        {55, instrument}
-      ])
-    end)
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_cast({:send_message, type, fields}, state) do
-    send_message(state, type, fields)
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_cast(:request_positions, state) do
-    req_id = "pos_#{System.system_time(:millisecond)}"
-    today = DateTime.utc_now() |> DateTime.to_date() |> Date.to_iso8601(:basic)
-
-    send_message(state, "AN", [
-      {710, req_id},
-      {724, "0"},
-      {263, "1"},
-      {1, state.account},
-      {60, timestamp()},
-      {581, "1"},
-      {715, today}
-    ])
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_cast({:request_positions, interval}, state) do
-    send(self(), :refresh_positions)
-    Process.send_after(self(), :refresh_positions, interval)
-    handle_cast(:request_positions, state)
-  end
-
-  @impl true
-  def handle_cast(:request_orders, state) do
-    req_id = "orders_#{System.system_time(:millisecond)}"
-
-    send_message(state, "AF", [
-      {584, req_id},
-      {585, "7"}
-    ])
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_call(:get_account, _from, state) do
-    {:reply, state.account, state}
-  end
-
-  @impl true
-  def handle_call({:get_instrument, instrument}, _from, state) do
-    {:reply, state.instruments[instrument], state}
-  end
-
-  @impl true
-  def handle_call(:list_instruments, _from, state) do
-    {:reply, Map.keys(state.instruments), state}
-  end
-
-  @impl true
-  def handle_call(:get_collateral, _from, state) do
-    {:reply, state.collateral, state}
-  end
-
-  @impl true
-  def handle_call(:request_collateral, _from, state) do
-    if MapSet.member?(state.rejected_message_types, "BB") do
-      {:reply, {:error, :unsupported}, state}
-    else
-      send_message(state, "BB", [{263, "1"}, {909, "3"}])
-      {:reply, :ok, state}
-    end
-  end
-
-  @impl true
-  def handle_call(:get_positions, _from, state) do
-    {:reply, state.positions, state}
-  end
-
-  @impl true
-  def handle_call({:get_positions_by_symbol, symbol}, _from, state) do
-    positions =
-      state.positions
-      |> Enum.filter(fn {_id, pos} -> pos.symbol == symbol end)
-      |> Enum.map(fn {_id, pos} -> pos end)
-
-    {:reply, positions, state}
-  end
-
-  @impl true
-  def handle_call({:get_position, position_id}, _from, state) do
-    {:reply, Map.get(state.positions, position_id), state}
-  end
-
-  @impl true
-  def handle_call(:get_orders, _from, state) do
-    {:reply, state.orders, state}
-  end
-
-  @impl true
-  def handle_call({:get_order, order_id}, _from, state) do
-    {:reply, Map.get(state.orders, order_id), state}
+    {connection_id, session_type} = session_key(pid)
+    FixAlchemy.SessionSupervisor.stop(connection_id, session_type)
   end
 
   @doc """
@@ -918,7 +180,7 @@ defmodule FixAlchemy.Client do
   @doc """
   Get the account ID for this connection.
   """
-  @spec get_account(GenServer.server()) :: binary()
+  @spec get_account(GenServer.server()) :: binary() | nil
   def get_account(conn) do
     GenServer.call(conn, :get_account)
   end
@@ -928,13 +190,14 @@ defmodule FixAlchemy.Client do
   """
   @spec get_collateral(GenServer.server()) :: map() | nil
   def get_collateral(conn) do
-    GenServer.call(conn, :get_collateral)
+    {connection_id, session_type} = session_key(conn)
+    Portfolio.get_collateral(connection_id, session_type)
   end
 
   @doc """
   Request a new collateral report from the server.
   """
-  @spec request_collateral(GenServer.server()) :: :ok
+  @spec request_collateral(GenServer.server()) :: :ok | {:error, :unsupported}
   def request_collateral(conn) do
     GenServer.call(conn, :request_collateral)
   end
@@ -948,11 +211,20 @@ defmodule FixAlchemy.Client do
   end
 
   @doc """
-  List all instruments currently known to the client.
+  Trading capabilities derived from this session's FIX specification.
+  """
+  @spec get_capabilities(GenServer.server()) :: FixAlchemy.Capabilities.t()
+  def get_capabilities(conn) do
+    GenServer.call(conn, :get_capabilities)
+  end
+
+  @doc """
+  List all instruments currently known to this session.
   """
   @spec list_instruments(GenServer.server()) :: [binary()]
   def list_instruments(conn) do
-    GenServer.call(conn, :list_instruments)
+    {connection_id, session_type} = session_key(conn)
+    MarketData.list_instruments(connection_id, session_type)
   end
 
   @doc """
@@ -960,7 +232,8 @@ defmodule FixAlchemy.Client do
   """
   @spec get_instrument(GenServer.server(), binary()) :: map() | nil
   def get_instrument(conn, instrument) do
-    GenServer.call(conn, {:get_instrument, instrument})
+    {connection_id, session_type} = session_key(conn)
+    MarketData.get_instrument(connection_id, session_type, instrument)
   end
 
   @doc """
@@ -970,14 +243,17 @@ defmodule FixAlchemy.Client do
     * `:order_id` - Custom order ID (default: auto-generated)
     * `:account` - Account ID (default: from connection)
     * `:position_effect` - "O" (open), "C" (close) (optional)
-    * `:order_type` - "1" (market), "2" (limit) (default: "1")
-    * `:time_in_force` - "1" (GTC), "3" (IOC), etc. (default: "1")
+    * `:order_type` - "1" (market), "2" (limit), "3" (stop), "4" (stop limit) (default: "1")
+    * `:time_in_force` - "0" (Day), "1" (GTC), "3" (IOC), "4" (FOK) (default: "1")
+    * `:price` - Limit price, required for limit and stop-limit orders (tag 44)
+    * `:stop_price` - Stop trigger price, required for stop and stop-limit orders (tag 99)
 
   ## Examples
 
       FixAlchemy.Client.order(conn, "EUR/USD", 1000, :buy)
+      FixAlchemy.Client.order(conn, "EUR/USD", 1000, :buy, order_type: "2", price: 1.1350)
+      FixAlchemy.Client.order(conn, "EUR/USD", 1000, :sell, order_type: "3", stop_price: 1.1300)
       FixAlchemy.Client.order(conn, "GBP/USD", 5000, :sell, position_effect: "C")
-      FixAlchemy.Client.order(conn, "USD/JPY", 2000, :buy, order_id: "custom_123")
   """
   @spec order(GenServer.server(), binary(), integer(), atom() | binary(), keyword()) :: :ok
   def order(conn, symbol, size, side, opts \\ []) do
@@ -985,33 +261,23 @@ defmodule FixAlchemy.Client do
     account = opts[:account] || get_account(conn)
     side = normalize_side(side)
 
-    fields = [
-      {1, account},
-      {38, "#{size}"},
-      {11, order_id},
-      {40, opts[:order_type] || "1"},
-      {54, side},
-      {55, symbol},
-      {59, opts[:time_in_force] || "1"},
-      {60, timestamp()}
-    ]
-
     fields =
-      if opts[:position_effect] do
-        fields ++ [{77, opts[:position_effect]}]
-      else
-        fields
-      end
+      [
+        {1, account},
+        {38, "#{size}"},
+        {11, order_id},
+        {40, opts[:order_type] || "1"},
+        {54, side},
+        {55, symbol},
+        {59, opts[:time_in_force] || "1"},
+        {60, timestamp()}
+      ]
+      |> append_field(44, opts[:price])
+      |> append_field(99, opts[:stop_price])
+      |> append_field(77, opts[:position_effect])
+      |> append_field(9041, opts[:fxcm_pos_id])
 
-    fields =
-      if opts[:fxcm_pos_id] do
-        fields ++ [{9041, opts[:fxcm_pos_id]}]
-      else
-        fields
-      end
-
-    message = {"D", fields}
-    send_custom_message(conn, message)
+    send_custom_message(conn, {"D", fields})
   end
 
   @doc """
@@ -1023,71 +289,21 @@ defmodule FixAlchemy.Client do
 
       FixAlchemy.Client.close_position_by_id(conn, "74615492", 1000)
   """
-  @spec close_position_by_id(GenServer.server(), binary(), integer() | nil, keyword()) :: :ok | {:error, term()}
+  @spec close_position_by_id(GenServer.server(), binary(), integer() | nil, keyword()) ::
+          :ok | {:error, term()}
   def close_position_by_id(conn, position_id, size, opts \\ []) do
-    position = get_position(conn, position_id)
+    with {:ok, position} <- fetch_position(conn, position_id),
+         {:ok, symbol} <- fetch_position_symbol(position, position_id),
+         {:ok, actual_size} <- resolve_close_size(size, position, position_id) do
+      close_side = opposite_side(position, position_id)
+      Logger.info("Closing position #{position_id}: #{symbol} #{close_side} #{actual_size}")
 
-    if is_nil(position) do
-      Logger.error("Position #{position_id} not found, cannot close")
-      {:error, :position_not_found}
-    else
-      Logger.debug("Closing position: #{inspect(position)}")
+      opts =
+        opts
+        |> Keyword.put(:position_effect, "C")
+        |> Keyword.put(:fxcm_pos_id, position_id)
 
-      close_side =
-        case position do
-          %{side: :buy} ->
-            :sell
-
-          %{side: :sell} ->
-            :buy
-
-          %{side: :long} ->
-            :sell
-
-          %{side: :short} ->
-            :buy
-
-          _ ->
-            Logger.warning("Position #{position_id} has unknown side, defaulting close to sell")
-            :sell
-        end
-
-      symbol = position[:symbol]
-
-      if is_nil(symbol) do
-        Logger.error("Position #{position_id} has no symbol: #{inspect(position)}")
-        {:error, :no_symbol}
-      else
-        actual_size =
-          if size do
-            size
-          else
-            position_size = position[:size]
-
-            if is_binary(position_size) do
-              String.to_integer(position_size)
-            else
-              position_size
-            end
-          end
-
-        if is_nil(actual_size) do
-          Logger.error(
-            "Could not determine position size for #{position_id}: #{inspect(position)}"
-          )
-
-          {:error, :no_size}
-        else
-          Logger.info("Closing position #{position_id}: #{symbol} #{close_side} #{actual_size}")
-
-          opts =
-            opts
-            |> Keyword.put(:position_effect, "C")
-            |> Keyword.put(:fxcm_pos_id, position_id)
-
-          order(conn, symbol, actual_size, close_side, opts)
-        end
-      end
+      order(conn, symbol, actual_size, close_side, opts)
     end
   end
 
@@ -1122,9 +338,9 @@ defmodule FixAlchemy.Client do
         :ok
 
       positions ->
-        Enum.each(positions, fn pos ->
-          size = String.to_integer(pos.size)
-          close_position_by_id(conn, pos.position_id, size, opts)
+        Enum.each(positions, fn position ->
+          size = String.to_integer(position.size)
+          close_position_by_id(conn, position.position_id, size, opts)
         end)
 
         :ok
@@ -1138,21 +354,19 @@ defmodule FixAlchemy.Client do
 
   ## Examples
 
-      FixAlchemy.Client.close_position(conn, "EUR/USD", 1000)  # Closes 1000 of all positions
+      FixAlchemy.Client.close_position(conn, "EUR/USD", 1000)
   """
   @spec close_position(GenServer.server(), binary(), integer(), keyword()) :: :ok
   def close_position(conn, symbol, size, opts \\ []) do
-    positions = get_positions_by_symbol(conn, symbol)
-
-    case positions do
+    case get_positions_by_symbol(conn, symbol) do
       [] ->
         Logger.warning("No positions found for #{symbol}, defaulting close to sell")
         order(conn, symbol, size, :sell, Keyword.put(opts, :position_effect, "C"))
 
       positions ->
-        Enum.each(positions, fn pos ->
+        Enum.each(positions, fn position ->
           close_side =
-            case pos.side do
+            case position.side do
               :buy -> :sell
               :sell -> :buy
               :long -> :sell
@@ -1180,91 +394,240 @@ defmodule FixAlchemy.Client do
   end
 
   @doc """
-  Get a specific order by ID.
+  Get all cached positions.
 
-  Returns the cached order data or nil if not found.
-
-  ## Examples
-
-      order = FixAlchemy.Client.get_order(conn, "EUR/USD_1735480000")
+  Returns a map of position_id => position data.
+  For hedging accounts (like FXCM), multiple positions can exist for the same symbol.
   """
-  @spec get_order(GenServer.server(), binary()) :: map() | nil
-  def get_order(conn, order_id) do
-    GenServer.call(conn, {:get_order, order_id})
+  @spec get_positions(GenServer.server()) :: map()
+  def get_positions(conn) do
+    {connection_id, session_type} = session_key(conn)
+    Portfolio.get_positions(connection_id, session_type)
   end
 
   @doc """
-  Cancel a pending order.
+  Get positions for a specific symbol.
+
+  Returns a list of positions for the given symbol (useful for hedging accounts).
+  """
+  @spec get_positions_by_symbol(GenServer.server(), binary()) :: [map()]
+  def get_positions_by_symbol(conn, symbol) do
+    {connection_id, session_type} = session_key(conn)
+    Portfolio.get_positions_by_symbol(connection_id, session_type, symbol)
+  end
+
+  @doc """
+  Get a specific position by ID.
+  """
+  @spec get_position(GenServer.server(), binary()) :: map() | nil
+  def get_position(conn, position_id) do
+    {connection_id, session_type} = session_key(conn)
+    Portfolio.get_position(connection_id, session_type, position_id)
+  end
+
+  @doc """
+  Request open orders from the server.
+  """
+  @spec request_orders(GenServer.server()) :: :ok
+  def request_orders(conn) do
+    GenServer.cast(conn, :request_orders)
+  end
+
+  @doc """
+  Get cached open orders.
+  """
+  @spec get_orders(GenServer.server()) :: map()
+  def get_orders(conn) do
+    {connection_id, session_type} = session_key(conn)
+    Portfolio.get_orders(connection_id, session_type)
+  end
+
+  @doc """
+  Get a specific order by ID.
+
+  Returns the cached order data or nil if not found.
+  """
+  @spec get_order(GenServer.server(), binary()) :: map() | nil
+  def get_order(conn, order_id) do
+    {connection_id, session_type} = session_key(conn)
+    Portfolio.get_order(connection_id, session_type, order_id)
+  end
+
+  @doc """
+  Send a contingency order group (35=E NewOrderList).
+
+  `contingency` is `:oco`, `:oto`, `:els`, or a raw integer for venue-specific
+  ContingencyType values. Orders are maps with `:symbol`, `:quantity`,
+  `:side`, and optionally `:type` (default `:market`), `:price`,
+  `:stop_price`, `:tif` (default `:gtc`), `:position_effect`, and `:pos_id`.
+  All members share one ClOrdLinkID.
+  """
+  @spec order_list(GenServer.server(), atom() | integer(), [map()]) :: :ok
+  def order_list(conn, contingency, orders) when is_list(orders) and orders != [] do
+    account = get_account(conn)
+    list_id = "list_#{System.unique_integer([:positive])}"
+
+    fields =
+      [
+        {66, list_id},
+        {1385, contingency_code(contingency)},
+        {68, length(orders)},
+        {73, length(orders)}
+      ] ++ list_member_fields(orders, list_id, account)
+
+    send_custom_message(conn, {"E", fields})
+  end
+
+  @doc """
+  Place an entry order with attached stop loss and/or take profit.
+
+  The entry executes at market unless `:entry_type`/`:price`/`:entry_stop`
+  say otherwise; protective orders are placed on the opposite side and
+  linked in one contingency group (`:els` by default, override with
+  `:contingency`).
+
+  ## Options
+
+    * `:stop_loss` - Stop trigger price for the protective stop
+    * `:take_profit` - Limit price for the profit target
+    * `:entry_type` - `:market` (default), `:limit`, `:stop`, `:stop_limit`
+    * `:price` - Entry limit price (limit / stop-limit entries)
+    * `:entry_stop` - Entry stop trigger (stop / stop-limit entries)
+    * `:tif` - Time in force for all members (default `:gtc`)
+    * `:account` - Account override
+
+  ## Examples
+
+      FixAlchemy.Client.bracket_order(conn, "EUR/USD", 1000, :buy,
+        stop_loss: 1.1300,
+        take_profit: 1.1500
+      )
+  """
+  @spec bracket_order(GenServer.server(), binary(), integer(), atom(), keyword()) ::
+          :ok | {:error, :no_protection_given}
+  def bracket_order(conn, symbol, quantity, side, opts) do
+    protection =
+      protective_orders(
+        symbol,
+        quantity,
+        side,
+        opts[:stop_loss],
+        opts[:take_profit],
+        opts[:tif] || :gtc,
+        nil
+      )
+
+    if protection == [] do
+      {:error, :no_protection_given}
+    else
+      entry = %{
+        symbol: symbol,
+        quantity: quantity,
+        side: side,
+        type: opts[:entry_type] || :market,
+        price: opts[:price],
+        stop_price: opts[:entry_stop],
+        tif: opts[:tif] || :gtc
+      }
+
+      order_list(conn, opts[:contingency] || :els, [entry | protection])
+    end
+  end
+
+  @doc """
+  Attach stop loss and/or take profit to an open position.
+
+  Places closing orders on the opposite side referencing the position
+  (FXCMPosID 9041). Both given → an OCO pair; one given → a single order.
+
+  ## Options
+
+    * `:stop_loss` - Stop trigger price
+    * `:take_profit` - Limit price
+    * `:tif` - Time in force (default `:gtc`)
+  """
+  @spec attach_protection(GenServer.server(), map(), keyword()) ::
+          :ok | {:error, :no_protection_given}
+  def attach_protection(conn, position, opts) do
+    orders =
+      protective_orders(
+        position.symbol,
+        position.quantity,
+        position.side,
+        opts[:stop_loss],
+        opts[:take_profit],
+        opts[:tif] || :gtc,
+        position[:pos_id]
+      )
+
+    case orders do
+      [] -> {:error, :no_protection_given}
+      [single] -> place_protective_single(conn, single)
+      pair -> order_list(conn, :oco, pair)
+    end
+  end
+
+  @doc """
+  Cancel a working order (35=F).
 
   ## Examples
 
       FixAlchemy.Client.cancel_order(conn, "EUR/USD_1735480000")
   """
-  @spec cancel_order(GenServer.server(), binary()) :: :ok
+  @spec cancel_order(GenServer.server(), binary()) :: :ok | {:error, :order_not_found}
   def cancel_order(conn, order_id) do
-    order = get_order(conn, order_id)
-
-    if order do
-      cancel_id = "CANCEL_#{DateTime.utc_now() |> DateTime.to_unix()}"
-      symbol = order[:symbol] || order.data[:symbol]
-      side = order[:side] || order.data[:side]
-
-      fields = [
-        {11, cancel_id},
-        {41, order_id},
-        {54, normalize_side(side)},
-        {55, symbol},
-        {60, timestamp()}
-      ]
-
-      send_custom_message(conn, {"F", fields})
-    else
-      Logger.warning("Order #{order_id} not found, cannot cancel")
-      :ok
-    end
+    with_tracked_order(conn, order_id, fn order ->
+      send_custom_message(
+        conn,
+        {"F",
+         [
+           {41, order[:cl_ord_id] || order[:order_id]},
+           {11, "cxl_#{System.unique_integer([:positive])}"},
+           {1, order[:account]},
+           {55, order[:symbol]},
+           {54, order[:side]},
+           {38, order[:order_qty]},
+           {60, timestamp()}
+         ]}
+      )
+    end)
   end
 
   @doc """
-  Modify a pending order's price and/or quantity.
+  Amend a working order's price, stop price, or quantity (35=G).
+
+  ## Options
+
+    * `:price` - New limit price (tag 44)
+    * `:stop_price` - New stop trigger price (tag 99)
+    * `:quantity` - New order quantity (tag 38, defaults to the current quantity)
 
   ## Examples
 
-      FixAlchemy.Client.modify_order(conn, "EUR/USD_1735480000", price: "1.0850", size: 2000)
+      FixAlchemy.Client.modify_order(conn, "EUR/USD_1735480000", price: "1.0850")
+      FixAlchemy.Client.modify_order(conn, "EUR/USD_1735480000", stop_price: "1.0800", quantity: 2000)
   """
-  @spec modify_order(GenServer.server(), binary(), keyword()) :: :ok
+  @spec modify_order(GenServer.server(), binary(), keyword()) ::
+          :ok | {:error, :order_not_found}
   def modify_order(conn, order_id, opts \\ []) do
-    order = get_order(conn, order_id)
-
-    if order do
-      replace_id = "MODIFY_#{DateTime.utc_now() |> DateTime.to_unix()}"
-      account = opts[:account] || get_account(conn)
-      symbol = order[:symbol] || order.data[:symbol]
-      side = order[:side] || order.data[:side]
-      size = opts[:size] || order[:order_qty] || order.data[:order_qty]
-      price = opts[:price]
-
-      fields = [
-        {1, account},
-        {11, replace_id},
-        {38, "#{size}"},
-        {41, order_id},
-        {54, normalize_side(side)},
-        {55, symbol},
-        {60, timestamp()}
-      ]
-
+    with_tracked_order(conn, order_id, fn order ->
       fields =
-        if price do
-          fields ++ [{44, "#{price}"}]
-        else
-          fields
-        end
+        [
+          {41, order[:cl_ord_id] || order[:order_id]},
+          {11, "rpl_#{System.unique_integer([:positive])}"},
+          {1, order[:account]},
+          {55, order[:symbol]},
+          {54, order[:side]},
+          {40, order[:ord_type]},
+          {38, opts[:quantity] || opts[:size] || order[:order_qty]},
+          {59, order[:time_in_force] || "1"},
+          {60, timestamp()}
+        ]
+        |> append_field(44, opts[:price] || order[:price])
+        |> append_field(99, opts[:stop_price] || order[:stop_px])
 
       send_custom_message(conn, {"G", fields})
-    else
-      Logger.warning("Order #{order_id} not found, cannot modify")
-      :ok
-    end
+    end)
   end
 
   @doc """
@@ -1284,11 +647,6 @@ defmodule FixAlchemy.Client do
           keyword()
         ) :: :ok
   def limit_order(conn, symbol, size, side, price, opts \\ []) do
-    opts =
-      opts
-      |> Keyword.put(:order_type, "2")
-      |> Keyword.put(:price, price)
-
     fields = [
       {1, opts[:account] || get_account(conn)},
       {38, "#{size}"},
@@ -1354,123 +712,994 @@ defmodule FixAlchemy.Client do
   Get account summary in platform standard format.
 
   Returns key account metrics from the collateral report.
-
-  ## TradingBackend Standard Format
-
-  Returns:
-    - account_id: String (broker's account identifier)
-    - balance: Float (account balance)
-    - equity: Float (account equity/NAV)
-    - margin_used: Float (used margin, 0 if not applicable)
-    - margin_available: Float (available margin)
-    - currency: String (account currency)
-    - unrealized_pnl: Float (unrealized P&L, 0 if not available)
   """
   @spec get_account_summary(GenServer.server()) :: map() | nil
   def get_account_summary(conn) do
-    collateral = get_collateral(conn)
+    {connection_id, session_type} = session_key(conn)
+    Portfolio.get_account_summary(connection_id, session_type)
+  end
 
-    cond do
-      collateral ->
-        balance = parse_collateral_float(Map.get(collateral, :end_cash))
-        margin_used = parse_collateral_float(Map.get(collateral, :margin_used))
+  @doc """
+  Fetch historical candles over this FIX session.
 
-        %{
-          account_id: Map.get(collateral, :account) || "N/A",
-          balance: balance,
-          equity: parse_collateral_float(Map.get(collateral, :end_cash)),
-          margin_used: margin_used,
-          margin_available: balance - margin_used,
-          currency: "USD",
-          unrealized_pnl: parse_collateral_float(Map.get(collateral, :total_net_value))
+  Sends an FXCM historical MarketDataRequest snapshot and collects one candle
+  per snapshot response. See `FixAlchemy.MarketData.request_historical_candles/4`
+  for options.
+
+  ## Examples
+
+      FixAlchemy.Client.request_historical_candles(conn, "EUR/USD",
+        interval: 1,
+        from: ~U[2026-07-22 10:00:00Z],
+        to: ~U[2026-07-22 12:00:00Z]
+      )
+  """
+  @spec request_historical_candles(GenServer.server(), binary(), keyword()) ::
+          {:ok, [map()]} | {:error, term()}
+  def request_historical_candles(conn, symbol, opts \\ []) do
+    {connection_id, session_type} = session_key(conn)
+    MarketData.request_historical_candles(connection_id, session_type, symbol, opts)
+  end
+
+  @impl true
+  def init(opts) do
+    {spec_name, spec_modules} = Parser.init(opts)
+
+    state =
+      __MODULE__
+      |> struct!(Keyword.take(opts, session_option_keys()))
+      |> Map.merge(%{
+        session_type: Keyword.get(opts, :session_type, :trading),
+        host: opts |> Keyword.fetch!(:host) |> to_charlist(),
+        buffer: <<>>,
+        sequence: Sequence.new(),
+        spec_name: spec_name,
+        spec_modules: spec_modules
+      })
+
+    state = %{state | store: state.message_store.new(state.message_store_opts)}
+
+    {:ok, state, {:continue, :connect}}
+  end
+
+  @impl true
+  def handle_continue(:connect, state) do
+    attempt_connect(state)
+  end
+
+  @impl true
+  def terminate(reason, state) do
+    if state.socket do
+      if state.logged_in do
+        send_message(state, "5", [])
+      end
+
+      transport_close(state)
+    end
+
+    SessionStatus.mark_down(state.connection_id, state.session_type, reason)
+    :ok
+  end
+
+  @impl true
+  def handle_info(:connect, state) do
+    attempt_connect(state)
+  end
+
+  @impl true
+  def handle_info(:login, %{user_on_login: false} = state) do
+    Logger.info("Logging in", source: state.process_name)
+
+    state =
+      send_message(state, "A", [
+        {98, 0},
+        {108, state.heartbeat_interval},
+        {141, state.reset_seq_number}
+      ])
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(:login, %{user_on_login: true} = state) do
+    Logger.info("Logging in with credentials", source: state.process_name)
+
+    state =
+      send_message(state, "A", [
+        {98, 0},
+        {108, state.heartbeat_interval},
+        {141, state.reset_seq_number},
+        {553, state.username},
+        {554, state.password}
+      ])
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info({:tcp, _socket, msg}, state), do: handle_socket_data(msg, state)
+
+  @impl true
+  def handle_info({:ssl, _socket, msg}, state), do: handle_socket_data(msg, state)
+
+  @impl true
+  def handle_info({:tcp_closed, _socket}, state), do: handle_socket_closed(state)
+
+  @impl true
+  def handle_info({:ssl_closed, _socket}, state), do: handle_socket_closed(state)
+
+  @impl true
+  def handle_info({:tcp_error, _socket, reason}, state), do: handle_socket_error(reason, state)
+
+  @impl true
+  def handle_info({:ssl_error, _socket, reason}, state), do: handle_socket_error(reason, state)
+
+  @impl true
+  def handle_info(:liveness_tick, state) do
+    case check_liveness(state) do
+      {:noreply, state} -> {:noreply, schedule_liveness(state)}
+      other -> other
+    end
+  end
+
+  @impl true
+  def handle_info({:sequence_failure, reason}, state) do
+    Logger.error("Disconnecting after sequence failure: #{inspect(reason)}",
+      source: state.process_name
+    )
+
+    begin_reconnect(state, reason)
+  end
+
+  @impl true
+  def handle_info(:refresh_positions, state) do
+    GenServer.cast(self(), :request_positions)
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(_info, state) do
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_cast({:subscribe_market_data, instruments, pubsub_module, pubsub_topic}, state) do
+    MarketData.set_pubsub(state.connection_id, state.session_type, pubsub_module)
+    state = %{state | pubsub_module: pubsub_module, pubsub_topic: pubsub_topic}
+
+    if state.logged_in do
+      {:noreply, send_market_data_request(state, instruments)}
+    else
+      Logger.warning(
+        "Cannot subscribe to market data - not logged in yet, adding to pending list",
+        source: state.process_name
+      )
+
+      pending = state.pending_subscriptions ++ instruments
+      {:noreply, %{state | pending_subscriptions: pending}}
+    end
+  end
+
+  @impl true
+  def handle_cast({:unsubscribe_market_data, instruments}, state) do
+    state =
+      Enum.reduce(instruments, state, fn instrument, state ->
+        send_message(state, "V", [
+          {262, "md_#{instrument}"},
+          {263, "2"},
+          {264, "1"},
+          {265, "1"},
+          {267, "2"},
+          {269, "0"},
+          {269, "1"},
+          {146, "1"},
+          {55, instrument}
+        ])
+      end)
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_cast({:send_message, type, fields}, state) do
+    {:noreply, send_message(state, type, fields)}
+  end
+
+  @impl true
+  def handle_cast(:request_positions, state) do
+    {:noreply, send_position_request(state)}
+  end
+
+  @impl true
+  def handle_cast({:request_positions, interval}, state) do
+    send(self(), :refresh_positions)
+    Process.send_after(self(), :refresh_positions, interval)
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_cast(:request_orders, state) do
+    {:noreply, send_order_request(state)}
+  end
+
+  @impl true
+  def handle_call(:get_account, _from, state) do
+    {:reply, state.account, state}
+  end
+
+  @impl true
+  def handle_call(:get_capabilities, _from, state) do
+    [fields_module, _groups_module, messages_module] = state.spec_modules
+    {:reply, FixAlchemy.Capabilities.from_spec(fields_module, messages_module), state}
+  end
+
+  @impl true
+  def handle_call(:session_key, _from, state) do
+    {:reply, {state.connection_id, state.session_type}, state}
+  end
+
+  @impl true
+  def handle_call(:request_collateral, _from, state) do
+    if MapSet.member?(state.rejected_message_types, "BB") do
+      {:reply, {:error, :unsupported}, state}
+    else
+      {:reply, :ok, send_message(state, "BB", [{263, "1"}, {909, "3"}])}
+    end
+  end
+
+  defp handle_socket_data(msg, state) do
+    {buffer, messages} = Parser.parse(state.buffer <> msg)
+    messages = drop_invalid_checksums(messages, state)
+
+    state = Enum.reduce(messages, state, &dispatch_inbound/2)
+
+    state = %{
+      state
+      | buffer: buffer,
+        last_received: System.system_time(:millisecond),
+        test_request_pending: nil
+    }
+
+    activate_once(state)
+    {:noreply, state}
+  end
+
+  defp dispatch_inbound(raw_msg, %{sequence_recovery: false} = state) do
+    raw_msg
+    |> Parser.extract_msg_type()
+    |> handle_typed_message(raw_msg, state)
+  end
+
+  defp dispatch_inbound(raw_msg, state) do
+    msg_type = Parser.extract_msg_type(raw_msg)
+    fields = Parser.split_fields(raw_msg)
+
+    if msg_type == "4" do
+      apply_inbound_sequence_reset(state, fields, raw_msg)
+    else
+      check_inbound_sequence(state, msg_type, fields, raw_msg)
+    end
+  end
+
+  defp apply_inbound_sequence_reset(state, fields, raw_msg) do
+    case int_field(fields, "36") do
+      nil ->
+        handle_typed_message("4", raw_msg, state)
+
+      new_seq ->
+        Logger.info("SequenceReset received, expecting inbound #{new_seq}",
+          source: state.process_name
+        )
+
+        %{state | sequence: Sequence.reset_inbound_to(state.sequence, new_seq)}
+        |> release_queued_messages()
+    end
+  end
+
+  defp check_inbound_sequence(state, msg_type, fields, raw_msg) do
+    seq = int_field(fields, "34")
+    poss_dup? = field_value(fields, "43") == "Y"
+
+    case Sequence.receive_inbound(state.sequence, seq, raw_msg, poss_dup?) do
+      {:process, sequence} ->
+        %{state | sequence: sequence}
+        |> then(&handle_typed_message(msg_type, raw_msg, &1))
+        |> release_queued_messages()
+
+      {:queued, sequence} ->
+        %{state | sequence: sequence}
+
+      {:ignore, sequence} ->
+        Logger.debug("Ignoring duplicate message with seq #{seq}", source: state.process_name)
+        %{state | sequence: sequence}
+
+      {:gap, begin_seq, end_seq, sequence} ->
+        Logger.warning(
+          "Inbound sequence gap: expected #{begin_seq}, received #{seq}. Requesting resend.",
+          source: state.process_name
+        )
+
+        %{state | sequence: sequence}
+        |> send_message("2", [{7, begin_seq}, {16, end_seq}])
+
+      {:too_low, expected, sequence} ->
+        text = "MsgSeqNum too low, expecting #{expected} but received #{seq}"
+        Logger.error(text, source: state.process_name)
+
+        %{state | sequence: sequence}
+        |> send_message("5", [{58, text}])
+        |> then(&begin_disconnect(&1, :sequence_too_low))
+    end
+  end
+
+  defp release_queued_messages(state) do
+    {released, sequence} = Sequence.release(state.sequence)
+
+    Enum.reduce(released, %{state | sequence: sequence}, fn raw_msg, state ->
+      handle_typed_message(Parser.extract_msg_type(raw_msg), raw_msg, state)
+    end)
+  end
+
+  defp begin_disconnect(state, reason) do
+    send(self(), {:sequence_failure, reason})
+    state
+  end
+
+  defp handle_socket_closed(state) do
+    Logger.error("Connection closed", source: state.process_name)
+    begin_reconnect(%{state | socket: nil}, :tcp_closed)
+  end
+
+  defp handle_socket_error(reason, state) do
+    Logger.error("Transport error: #{inspect(reason)}", source: state.process_name)
+    begin_reconnect(%{state | socket: nil}, {:tcp_error, reason})
+  end
+
+  defp attempt_connect(state) do
+    case transport_connect(state) do
+      {:ok, socket} ->
+        Logger.info("TCP connected to #{state.host}:#{state.port} [#{state.session_type}]",
+          source: state.process_name
+        )
+
+        SessionStatus.put(state.connection_id, state.session_type, :connected)
+        now = System.system_time(:millisecond)
+        send(self(), :login)
+
+        state = %{
+          state
+          | socket: socket,
+            sequence: reset_sequence_on_connect(state),
+            store: reset_store_on_connect(state),
+            buffer: <<>>,
+            logged_in: false,
+            test_request_pending: nil,
+            last_received: now,
+            last_sent: now
         }
 
+        {:noreply, schedule_liveness(state)}
+
+      {:error, reason} ->
+        Logger.error("Failed to connect: #{inspect(reason)}", source: state.process_name)
+        begin_reconnect(state, connect_failure_reason(state, reason))
+    end
+  end
+
+  defp reset_sequence_on_connect(%{reset_seq_number: "Y"}), do: Sequence.new()
+  defp reset_sequence_on_connect(%{sequence: sequence}), do: sequence
+
+  defp reset_store_on_connect(%{reset_seq_number: "Y"} = state) do
+    state.message_store.reset(state.store)
+  end
+
+  defp reset_store_on_connect(%{store: store}), do: store
+
+  defp connect_failure_reason(state, reason) do
+    "TCP connect to #{state.host}:#{state.port} failed: #{inspect(reason)}"
+  end
+
+  defp begin_reconnect(state, reason) do
+    if state.socket, do: transport_close(state)
+    SessionStatus.mark_down(state.connection_id, state.session_type, reason)
+
+    state = %{
+      cancel_liveness(state)
+      | socket: nil,
+        logged_in: false,
+        buffer: <<>>,
+        test_request_pending: nil
+    }
+
+    attempts = state.reconnect_attempts + 1
+
+    if attempts > @max_reconnect_attempts do
+      {:stop, {:reconnect_failed, reason}, state}
+    else
+      delay = reconnect_delay(attempts)
+
+      Logger.info("Reconnecting in #{delay}ms (attempt #{attempts}/#{@max_reconnect_attempts})",
+        source: state.process_name
+      )
+
+      SessionStatus.put(state.connection_id, state.session_type, :connecting)
+      Process.send_after(self(), :connect, delay)
+      {:noreply, %{state | reconnect_attempts: attempts}}
+    end
+  end
+
+  defp reconnect_delay(attempts) do
+    min(1_000 * Integer.pow(2, attempts - 1), @max_reconnect_delay_ms)
+  end
+
+  defp check_liveness(%{socket: nil} = state), do: {:noreply, state}
+
+  defp check_liveness(state) do
+    now = System.system_time(:millisecond)
+    interval_ms = state.heartbeat_interval * 1_000
+
+    state =
+      if now - state.last_sent >= interval_ms do
+        send_message(state, "0", [])
+      else
+        state
+      end
+
+    cond do
+      state.test_request_pending && now - state.test_request_pending >= interval_ms ->
+        Logger.error("No response to TestRequest, connection considered dead",
+          source: state.process_name
+        )
+
+        begin_reconnect(state, :heartbeat_timeout)
+
+      is_nil(state.test_request_pending) && now - state.last_received >= interval_ms ->
+        state = send_message(state, "1", [{112, "ping_#{now}"}])
+        {:noreply, %{state | test_request_pending: now}}
+
       true ->
-        account = get_account(conn)
-
-        if account && account != "" do
-          %{
-            account_id: account,
-            balance: 0.0,
-            equity: 0.0,
-            margin_used: 0.0,
-            margin_available: 0.0,
-            currency: "USD",
-            unrealized_pnl: 0.0
-          }
-        else
-          nil
-        end
+        {:noreply, state}
     end
   end
 
-  defp parse_collateral_float(nil), do: 0.0
+  defp schedule_liveness(%{socket: nil} = state), do: state
 
-  defp parse_collateral_float(value) when is_binary(value) do
-    case Float.parse(value) do
-      {float, _} -> float
-      :error -> 0.0
+  defp schedule_liveness(state) do
+    state = cancel_liveness(state)
+    delay = max(next_liveness_deadline(state) - System.system_time(:millisecond), 0)
+    %{state | liveness_timer: Process.send_after(self(), :liveness_tick, delay)}
+  end
+
+  defp next_liveness_deadline(state) do
+    interval_ms = state.heartbeat_interval * 1_000
+    send_deadline = state.last_sent + interval_ms
+
+    receive_deadline =
+      case state.test_request_pending do
+        nil -> state.last_received + interval_ms
+        pending_since -> pending_since + interval_ms
+      end
+
+    min(send_deadline, receive_deadline)
+  end
+
+  defp cancel_liveness(%{liveness_timer: nil} = state), do: state
+
+  defp cancel_liveness(state) do
+    Process.cancel_timer(state.liveness_timer)
+    %{state | liveness_timer: nil}
+  end
+
+  defp drop_invalid_checksums(messages, %{validate_checksum: false}), do: messages
+
+  defp drop_invalid_checksums(messages, state) do
+    Enum.filter(messages, fn message ->
+      if Parser.checksum_valid?(message) do
+        true
+      else
+        Logger.error("Dropping message with invalid checksum: #{inspect(message)}",
+          source: state.process_name
+        )
+
+        false
+      end
+    end)
+  end
+
+  defp handle_typed_message("A", raw_msg, state) do
+    Logger.info("Logon accepted", source: state.process_name)
+    run_reaction(:logon, raw_msg, %{state | reconnect_attempts: 0})
+  end
+
+  defp handle_typed_message("0", _raw_msg, state), do: state
+
+  defp handle_typed_message("1", raw_msg, state) do
+    fields =
+      case List.keyfind(Parser.split_fields(raw_msg), "112", 0) do
+        {"112", test_req_id} -> [{112, test_req_id}]
+        nil -> []
+      end
+
+    send_message(state, "0", fields)
+  end
+
+  defp handle_typed_message("5", raw_msg, state) do
+    msg = decode(raw_msg, state)
+    text = Map.get(msg, :text)
+
+    reason =
+      if state.logged_in do
+        "Server logged out#{if text, do: ": #{text}"}"
+      else
+        "Logon rejected#{if text, do: ": #{text}"}"
+      end
+
+    Logger.error("Logout received: #{reason}", source: state.process_name)
+    SessionStatus.mark_down(state.connection_id, state.session_type, reason)
+    %{state | logged_in: false}
+  end
+
+  defp handle_typed_message("3", raw_msg, state) do
+    msg = decode(raw_msg, state)
+    ref_msg_type = Map.get(msg, :ref_msg_type)
+    session_reject_reason = Map.get(msg, :session_reject_reason)
+
+    Logger.error(
+      "Message rejected by server: type=#{ref_msg_type}, seq=#{Map.get(msg, :ref_seq_num)}, " <>
+        "reason=#{Map.get(msg, :text)} (code: #{session_reject_reason})",
+      source: state.process_name
+    )
+
+    if session_reject_reason == "11" and ref_msg_type do
+      Logger.warning("Message type #{ref_msg_type} not supported by server, will not retry",
+        source: state.process_name
+      )
+
+      %{state | rejected_message_types: MapSet.put(state.rejected_message_types, ref_msg_type)}
+    else
+      state
     end
   end
 
-  defp parse_collateral_float(value) when is_number(value), do: value
+  defp handle_typed_message("2", raw_msg, %{sequence_recovery: true} = state) do
+    fields = Parser.split_fields(raw_msg)
+    begin_seq = int_field(fields, "7") || 1
+    last_sent = Sequence.peek_outbound(state.sequence) - 1
 
-  @doc """
-  Get all cached positions.
+    end_seq =
+      case int_field(fields, "16") do
+        nil -> last_sent
+        0 -> last_sent
+        requested -> min(requested, last_sent)
+      end
 
-  Returns a map of position_id => position data.
-  For hedging accounts (like FXCM), multiple positions can exist for the same symbol.
-  """
-  @spec get_positions(GenServer.server()) :: map()
-  def get_positions(conn) do
-    GenServer.call(conn, :get_positions)
+    Logger.info("ResendRequest received for #{begin_seq}-#{end_seq}", source: state.process_name)
+    replay_range(state, begin_seq, end_seq)
   end
 
-  @doc """
-  Get positions for a specific symbol.
-
-  Returns a list of positions for the given symbol (useful for hedging accounts).
-  """
-  @spec get_positions_by_symbol(GenServer.server(), binary()) :: [map()]
-  def get_positions_by_symbol(conn, symbol) do
-    GenServer.call(conn, {:get_positions_by_symbol, symbol})
+  defp handle_typed_message(msg_type, raw_msg, state) do
+    run_reaction(msg_type, raw_msg, state)
   end
 
-  @doc """
-  Get a specific position by ID.
-  """
-  @spec get_position(GenServer.server(), binary()) :: map() | nil
-  def get_position(conn, position_id) do
-    GenServer.call(conn, {:get_position, position_id})
+  defp run_reaction(trigger, raw_msg, state) do
+    trigger
+    |> state.react.(raw_msg, reaction_context(state))
+    |> Enum.reduce(state, &apply_command/2)
   end
 
-  @doc """
-  Request open orders from the server.
-  """
-  @spec request_orders(GenServer.server()) :: :ok
-  def request_orders(conn) do
-    GenServer.cast(conn, :request_orders)
+  defp reaction_context(state) do
+    Map.take(state, [
+      :account,
+      :username,
+      :password,
+      :target_sub_id,
+      :session_type,
+      :connection_id,
+      :user_on_login,
+      :logged_in,
+      :rejected_message_types
+    ])
   end
 
-  @doc """
-  Get cached open orders.
-  """
-  @spec get_orders(GenServer.server()) :: map()
-  def get_orders(conn) do
-    GenServer.call(conn, :get_orders)
+  defp apply_command({:send, msg_type, fields}, state), do: send_message(state, msg_type, fields)
+  defp apply_command({:account, account}, state), do: %{state | account: account}
+  defp apply_command(:logged_in, state), do: mark_logged_in(state)
+
+  defp mark_logged_in(%{logged_in: true} = state), do: state
+
+  defp mark_logged_in(state) do
+    SessionStatus.put(state.connection_id, state.session_type, :logged_in)
+
+    %{state | logged_in: true}
+    |> process_pending_subscriptions()
+  end
+
+  defp process_pending_subscriptions(%{pending_subscriptions: []} = state), do: state
+
+  defp process_pending_subscriptions(state) do
+    Logger.info("Processing #{length(state.pending_subscriptions)} pending subscriptions",
+      source: state.process_name
+    )
+
+    state
+    |> send_market_data_request(state.pending_subscriptions)
+    |> Map.put(:pending_subscriptions, [])
+  end
+
+  defp send_position_request(state) do
+    send_message(state, "AN", [
+      {710, "pos_#{System.system_time(:millisecond)}"},
+      {724, "0"},
+      {263, "1"},
+      {1, state.account},
+      {60, timestamp()},
+      {581, "1"},
+      {715, DateTime.utc_now() |> DateTime.to_date() |> Date.to_iso8601(:basic)}
+    ])
+  end
+
+  defp send_order_request(state) do
+    send_message(state, "AF", [
+      {584, "orders_#{System.system_time(:millisecond)}"},
+      {585, "7"}
+    ])
+  end
+
+  defp send_market_data_request(state, instruments) do
+    no_symbols = length(instruments)
+    symbols = Enum.map(instruments, &{55, &1})
+
+    send_message(
+      state,
+      "V",
+      [
+        {262, "md_#{no_symbols}"},
+        {263, "1"},
+        {264, "1"},
+        {265, "1"},
+        {267, "2"},
+        {269, "0"},
+        {269, "1"},
+        {146, "#{no_symbols}"}
+      ] ++ symbols
+    )
+  end
+
+  defp send_message(%{socket: nil} = state, msg_type, _fields) do
+    Logger.warning("Not connected, dropping outbound #{msg_type}", source: state.process_name)
+    state
+  end
+
+  defp send_message(state, msg_type, fields) do
+    if MapSet.member?(state.rejected_message_types, msg_type) do
+      Logger.debug("Skipping send of #{msg_type} - message type rejected by server",
+        source: state.process_name
+      )
+
+      state
+    else
+      {seq, sequence} = Sequence.next_outbound(state.sequence)
+      emit(%{state | sequence: sequence}, msg_type, fields, seq)
+    end
+  end
+
+  defp emit(state, msg_type, fields, seq) do
+    msg =
+      ([
+         {35, msg_type},
+         {34, seq},
+         {49, state.sender_comp_id},
+         {52, timestamp()},
+         {56, state.target_comp_id},
+         {57, state.target_sub_id}
+       ] ++ fields)
+      |> Enum.reject(fn {_tag, value} -> is_nil(value) or value == "" end)
+      |> Enum.map(fn {tag, value} -> "#{tag}=#{value}" end)
+      |> Enum.join(<<1>>)
+
+    msg = <<1>> <> msg
+    length = byte_size(msg)
+    msg = "8=#{state.fix_version}" <> <<1>> <> "9=#{length}" <> msg <> <<1>>
+
+    checksum = Parser.calculate_checksum(msg)
+    full_msg = msg <> "10=#{checksum}" <> <<1>>
+
+    transport_send(state, full_msg)
+
+    state
+    |> store_sent(seq, full_msg)
+    |> Map.put(:last_sent, System.system_time(:millisecond))
+  end
+
+  defp store_sent(%{sequence_recovery: false} = state, _seq, _message), do: state
+
+  defp store_sent(state, seq, message) do
+    %{state | store: state.message_store.put(state.store, seq, message)}
+  end
+
+  defp replay_range(state, begin_seq, end_seq) when begin_seq > end_seq, do: state
+
+  defp replay_range(state, begin_seq, end_seq) do
+    replayable =
+      state.store
+      |> state.message_store.fetch_range(begin_seq, end_seq)
+      |> Enum.reject(fn {_seq, message} ->
+        Parser.extract_msg_type(message) in @admin_msg_types
+      end)
+
+    {state, gap_start} =
+      Enum.reduce(replayable, {state, begin_seq}, fn {seq, message}, {state, gap_start} ->
+        state =
+          state
+          |> fill_gap(gap_start, seq)
+          |> resend_stored(seq, message)
+
+        {state, seq + 1}
+      end)
+
+    fill_gap(state, gap_start, end_seq + 1)
+  end
+
+  defp fill_gap(state, gap_start, next_seq) when gap_start >= next_seq, do: state
+
+  defp fill_gap(state, gap_start, next_seq) do
+    emit(state, "4", [{123, "Y"}, {36, next_seq}, {43, "Y"}], gap_start)
+  end
+
+  defp resend_stored(state, seq, message) do
+    fields = Parser.split_fields(message)
+    msg_type = field_value(fields, "35")
+    orig_sending_time = field_value(fields, "52")
+
+    body =
+      fields
+      |> Enum.reject(fn {tag, _value} -> tag in @rebuilt_header_tags end)
+      |> Enum.map(fn {tag, value} -> {tag, value} end)
+
+    emit(state, msg_type, body ++ [{43, "Y"}, {122, orig_sending_time}], seq)
+  end
+
+  defp field_value(fields, tag) do
+    case List.keyfind(fields, tag, 0) do
+      {^tag, value} -> value
+      nil -> nil
+    end
+  end
+
+  defp int_field(fields, tag) do
+    with value when is_binary(value) <- field_value(fields, tag),
+         {number, ""} <- Integer.parse(value) do
+      number
+    else
+      _absent_or_invalid -> nil
+    end
+  end
+
+  defp session_option_keys do
+    %__MODULE__{host: nil, port: nil, username: nil, sender_comp_id: nil}
+    |> Map.from_struct()
+    |> Map.keys()
+  end
+
+  defp transport_connect(%{tls: false} = state) do
+    :gen_tcp.connect(state.host, state.port, [:binary, active: :once])
+  end
+
+  defp transport_connect(state) do
+    :ssl.connect(state.host, state.port, [:binary, active: :once] ++ tls_options(state))
+  end
+
+  defp tls_options(state) do
+    base = [verify: :verify_peer, depth: 3, server_name_indication: state.host]
+
+    base =
+      if Keyword.has_key?(state.tls_opts, :cacerts) or
+           Keyword.has_key?(state.tls_opts, :cacertfile) or
+           state.tls_opts[:verify] == :verify_none do
+        base
+      else
+        Keyword.put(base, :cacerts, :public_key.cacerts_get())
+      end
+
+    Keyword.merge(base, state.tls_opts)
+  end
+
+  defp transport_send(%{tls: false} = state, data), do: :gen_tcp.send(state.socket, data)
+  defp transport_send(state, data), do: :ssl.send(state.socket, data)
+
+  defp transport_close(%{tls: false} = state), do: :gen_tcp.close(state.socket)
+  defp transport_close(state), do: :ssl.close(state.socket)
+
+  defp activate_once(%{socket: nil} = state), do: state
+
+  defp activate_once(%{tls: false} = state) do
+    :inet.setopts(state.socket, active: :once)
+    state
+  end
+
+  defp activate_once(state) do
+    :ssl.setopts(state.socket, active: :once)
+    state
+  end
+
+  defp decode(raw_msg, state), do: Parser.process_message(raw_msg, state.spec_name)
+
+  defp session_key(conn), do: GenServer.call(conn, :session_key)
+
+  defp fetch_position(conn, position_id) do
+    case get_position(conn, position_id) do
+      nil ->
+        Logger.error("Position #{position_id} not found, cannot close")
+        {:error, :position_not_found}
+
+      position ->
+        {:ok, position}
+    end
+  end
+
+  defp fetch_position_symbol(position, position_id) do
+    case position[:symbol] do
+      nil ->
+        Logger.error("Position #{position_id} has no symbol: #{inspect(position)}")
+        {:error, :no_symbol}
+
+      symbol ->
+        {:ok, symbol}
+    end
+  end
+
+  defp resolve_close_size(size, _position, _position_id) when is_integer(size), do: {:ok, size}
+
+  defp resolve_close_size(nil, position, position_id) do
+    case position[:size] do
+      nil ->
+        Logger.error("Could not determine position size for #{position_id}: #{inspect(position)}")
+
+        {:error, :no_size}
+
+      size when is_binary(size) ->
+        {:ok, String.to_integer(size)}
+
+      size when is_integer(size) ->
+        {:ok, size}
+    end
+  end
+
+  defp opposite_side(position, position_id) do
+    case position do
+      %{side: :buy} ->
+        :sell
+
+      %{side: :sell} ->
+        :buy
+
+      %{side: :long} ->
+        :sell
+
+      %{side: :short} ->
+        :buy
+
+      _ ->
+        Logger.warning("Position #{position_id} has unknown side, defaulting close to sell")
+        :sell
+    end
+  end
+
+  defp append_field(fields, _tag, nil), do: fields
+  defp append_field(fields, tag, value), do: fields ++ [{tag, "#{value}"}]
+
+  defp contingency_code(:oco), do: 1
+  defp contingency_code(:oto), do: 2
+  defp contingency_code(:els), do: 3
+  defp contingency_code(code) when is_integer(code), do: code
+
+  defp list_member_fields(orders, link_id, account) do
+    orders
+    |> Enum.with_index(1)
+    |> Enum.flat_map(fn {order, seq} ->
+      [
+        {11, order[:cl_ord_id] || "#{link_id}_#{seq}"},
+        {67, seq},
+        {583, link_id},
+        {1, order[:account] || account},
+        {55, order.symbol},
+        {54, normalize_side(order.side)},
+        {60, timestamp()},
+        {38, "#{order.quantity}"},
+        {40, order_type_code(order[:type] || :market)},
+        {59, tif_code(order[:tif] || :gtc)}
+      ]
+      |> append_field(44, order[:price])
+      |> append_field(99, order[:stop_price])
+      |> append_field(77, order[:position_effect])
+      |> append_field(9041, order[:pos_id])
+    end)
+  end
+
+  defp protective_orders(symbol, quantity, side, stop_loss, take_profit, tif, pos_id) do
+    closing_side = opposite(side)
+    position_effect = if pos_id, do: "C", else: nil
+
+    base = %{
+      symbol: symbol,
+      quantity: quantity,
+      side: closing_side,
+      tif: tif,
+      position_effect: position_effect,
+      pos_id: pos_id
+    }
+
+    stop =
+      if stop_loss, do: [Map.merge(base, %{type: :stop, stop_price: stop_loss})], else: []
+
+    profit =
+      if take_profit, do: [Map.merge(base, %{type: :limit, price: take_profit})], else: []
+
+    stop ++ profit
+  end
+
+  defp place_protective_single(conn, order) do
+    fields =
+      [
+        {1, order[:account] || get_account(conn)},
+        {38, "#{order.quantity}"},
+        {11, "prot_#{System.unique_integer([:positive])}"},
+        {40, order_type_code(order.type)},
+        {54, normalize_side(order.side)},
+        {55, order.symbol},
+        {59, tif_code(order[:tif] || :gtc)},
+        {60, timestamp()}
+      ]
+      |> append_field(44, order[:price])
+      |> append_field(99, order[:stop_price])
+      |> append_field(77, order[:position_effect])
+      |> append_field(9041, order[:pos_id])
+
+    send_custom_message(conn, {"D", fields})
+  end
+
+  defp order_type_code(type) when is_atom(type),
+    do: FixAlchemy.Capabilities.order_type_code(type) || "1"
+
+  defp order_type_code(code) when is_binary(code), do: code
+
+  defp tif_code(tif) when is_atom(tif), do: FixAlchemy.Capabilities.tif_code(tif) || "1"
+  defp tif_code(code) when is_binary(code), do: code
+
+  defp opposite(side) when side in [:buy, 1, "1", "buy", "B"], do: :sell
+  defp opposite(_side), do: :buy
+
+  defp with_tracked_order(conn, order_id, fun) do
+    {connection_id, session_type} = session_key(conn)
+
+    case Portfolio.get_order(connection_id, session_type, order_id) do
+      nil ->
+        Logger.warning(
+          "Order #{inspect(order_id)} not tracked; known orders: " <>
+            inspect(Map.keys(Portfolio.get_orders(connection_id, session_type)))
+        )
+
+        {:error, :order_not_found}
+
+      order ->
+        Logger.info(
+          "Acting on order #{inspect(order_id)}: cl_ord_id=#{inspect(order[:cl_ord_id])} " <>
+            "order_id=#{inspect(order[:order_id])} symbol=#{inspect(order[:symbol])}"
+        )
+
+        fun.(order)
+    end
   end
 
   defp normalize_side(side) when side in [1, "buy", "b", "Buy", "BUY", "B", :buy], do: 1
   defp normalize_side(side) when side in [2, "sell", "s", "Sell", "SELL", "S", :sell], do: 2
-  defp normalize_side(_), do: nil
+  defp normalize_side(_side), do: nil
 
-  defp maybe_broadcast(nil, _topic, _message), do: :ok
+  defp timestamp do
+    <<ret::binary-size(21), _::binary>> =
+      DateTime.utc_now()
+      |> Calendar.strftime("%Y%m%d-%H:%M:%S.%f")
 
-  defp maybe_broadcast(pubsub_module, topic, message) do
-    if Code.ensure_loaded?(Phoenix.PubSub) do
-      Phoenix.PubSub.broadcast(pubsub_module, topic, message)
-    else
-      :ok
-    end
+    ret
   end
 end

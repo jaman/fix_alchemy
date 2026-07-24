@@ -296,8 +296,17 @@ defmodule FixAlchemy.Client do
 
   def close_position_by_id(conn, position_id, size, opts \\ []) do
     with {:ok, position} <- fetch_position(conn, position_id),
-         {:ok, symbol} <- fetch_position_symbol(position, position_id),
-         {:ok, signed_qty} <- resolve_signed_qty(size, position, position_id),
+         {:ok, symbol} <- fetch_position_symbol(position, position_id) do
+      close_by_provenance(conn, position, position_id, symbol, size, opts)
+    end
+  end
+
+  defp close_by_provenance(conn, %{via: :report} = position, _position_id, symbol, _size, _opts) do
+    size_out(conn, symbol, signed_size(position))
+  end
+
+  defp close_by_provenance(conn, position, position_id, symbol, size, opts) do
+    with {:ok, signed_qty} <- resolve_signed_qty(size, position, position_id),
          {close_side, close_size} = close_order_for(signed_qty, position),
          :ok <- guard_order_qty(position_id, symbol, close_size) do
       Logger.info("Closing position #{position_id}: #{symbol} #{close_side} #{close_size}")
@@ -308,6 +317,25 @@ defmodule FixAlchemy.Client do
         |> Keyword.put(:fxcm_pos_id, position_id)
 
       order(conn, symbol, close_size, close_side, opts)
+    end
+  end
+
+  defp size_out(_conn, symbol, 0) do
+    Logger.info("Nothing to size out for #{symbol}")
+    :ok
+  end
+
+  defp size_out(conn, symbol, signed) do
+    close_side = if signed > 0, do: :sell, else: :buy
+    qty = abs(signed)
+
+    case guard_order_qty(symbol, symbol, qty) do
+      :ok ->
+        Logger.info("Sizing out #{symbol}: #{close_side} #{qty}")
+        order(conn, symbol, qty, close_side, order_type: "1")
+
+      error ->
+        error
     end
   end
 
@@ -323,45 +351,21 @@ defmodule FixAlchemy.Client do
   defp guard_order_qty(_position_id, _symbol, _qty), do: :ok
 
   @doc """
-  Close all positions for a symbol.
+  Close every position for a symbol, each one on its own terms.
 
-  For hedging accounts, closes each position separately by ID.
-
-  ## Options
-    * `:side` - Filter by side (:buy or :sell). If not provided, closes all positions.
-
-  ## Examples
-
-      FixAlchemy.Client.close_all_for_symbol(conn, "EUR/USD")
-      FixAlchemy.Client.close_all_for_symbol(conn, "USD/JPY", side: :buy)
+  Each position closes independently — FXCM legs by `9041`, netting-broker
+  positions by offsetting their own quantity — so a valid-lot leg still closes
+  even when another leg is an un-closeable odd-lot remnant.
   """
-  @spec close_all_for_symbol(GenServer.server(), binary(), keyword()) :: :ok | {:error, term()}
-  def close_all_for_symbol(conn, symbol, _opts \\ []) do
-    net =
-      conn
-      |> get_positions_by_symbol(symbol)
-      |> Enum.reduce(0, fn position, acc -> acc + signed_size(position) end)
+  @spec close_all_for_symbol(GenServer.server(), binary(), keyword()) :: :ok
+  def close_all_for_symbol(conn, symbol, opts \\ []) do
+    conn
+    |> get_positions_by_symbol(symbol)
+    |> Enum.each(fn position ->
+      close_position_by_id(conn, position.position_id, size_to_int(position.size), opts)
+    end)
 
-    close_net(conn, symbol, net)
-  end
-
-  defp close_net(_conn, symbol, 0) do
-    Logger.info("No net position to close for #{symbol}")
     :ok
-  end
-
-  defp close_net(conn, symbol, net) do
-    close_side = if net > 0, do: :sell, else: :buy
-    qty = abs(net)
-
-    case guard_order_qty(symbol, symbol, qty) do
-      :ok ->
-        Logger.info("Closing net position #{symbol}: #{close_side} #{qty}")
-        order(conn, symbol, qty, close_side, order_type: "1")
-
-      error ->
-        error
-    end
   end
 
   @doc """
@@ -1592,6 +1596,26 @@ defmodule FixAlchemy.Client do
     close_side = if long?, do: :sell, else: :buy
     {close_side, abs(signed_qty)}
   end
+
+  defp signed_size(position) do
+    magnitude = position |> Map.get(:size, "0") |> size_to_int() |> abs()
+
+    case Map.get(position, :side) do
+      side when side in [:sell, :short] -> -magnitude
+      _long -> magnitude
+    end
+  end
+
+  defp size_to_int(size) when is_integer(size), do: size
+
+  defp size_to_int(size) when is_binary(size) do
+    case Integer.parse(size) do
+      {int, _rest} -> int
+      :error -> 0
+    end
+  end
+
+  defp size_to_int(_size), do: 0
 
   defp append_field(fields, _tag, nil), do: fields
   defp append_field(fields, tag, value), do: fields ++ [{tag, "#{value}"}]

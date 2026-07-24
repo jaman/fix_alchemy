@@ -221,6 +221,7 @@ defmodule FixAlchemy.PositionTracker do
       entry_price: entry,
       current_price: entry,
       unrealized_pnl: 0.0,
+      via: Map.get(pos, :via) || Map.get(data, :via),
       order_id: Map.get(data, :order_id) || Map.get(pos, :order_id)
     }
   end

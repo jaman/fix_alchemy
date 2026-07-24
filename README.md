@@ -15,7 +15,7 @@ busy feed.
 - **Minimal-parse by default.** Framing and message-type routing cost a
   fraction of a full field decode. You opt into full decoding per message.
 - **Spec-driven.** Point it at a FIX spec XML file (`FIX44.xml`,
-  `FIXFXCM10.xml`, …) and it generates the field/message/group parsers for that
+  `FIXT11.xml`, …) and it generates the field/message/group parsers for that
   dialect. Any begin string is supported, including `FIXT.1.1` for FIX 5.x.
 - **Complete session layer.** Logon, heartbeats, TestRequest liveness probes,
   dead-connection detection, and reconnect with backoff — no configuration
@@ -43,7 +43,7 @@ FixAlchemy needs a FIX specification XML file. Point to it globally:
 
 ```elixir
 # config/config.exs
-config :fix_alchemy, spec_file: "priv/specs/FIXFXCM10.xml"
+config :fix_alchemy, spec_file: "priv/specs/FIX44.xml"
 ```
 
 or pass `spec_file:` per connection.
@@ -58,7 +58,7 @@ or pass `spec_file:` per connection.
     username: "demo",
     sender_comp_id: "CLIENT1",
     target_comp_id: "SERVER",
-    spec_file: "priv/specs/FIXFXCM10.xml"
+    spec_file: "priv/specs/FIX44.xml"
   )
 
 # Market data

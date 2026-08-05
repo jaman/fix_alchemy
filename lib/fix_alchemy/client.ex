@@ -466,14 +466,13 @@ defmodule FixAlchemy.Client do
     ] ++ default_appl_ver_id_field(state)
   end
 
-  defp default_appl_ver_id_field(%{default_appl_ver_id: nil} = state) do
-    case state.engine.fix_version do
-      "FIXT" <> _rest -> [{1137, "9"}]
-      _other -> []
+  defp default_appl_ver_id_field(state) do
+    case {state.engine.fix_version, state.default_appl_ver_id} do
+      {"FIXT" <> _rest, nil} -> [{1137, "9"}]
+      {"FIXT" <> _rest, appl_ver_id} -> [{1137, appl_ver_id}]
+      _versioned_session -> []
     end
   end
-
-  defp default_appl_ver_id_field(state), do: [{1137, state.default_appl_ver_id}]
 
   defp handle_socket_closed(state) do
     Logger.error("Connection closed", source: process_name(state))

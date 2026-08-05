@@ -146,6 +146,16 @@ defmodule FixAlchemy.ClientSessionTest do
       refute String.contains?(logon, "1137=")
     end
 
+    test "a versioned session declares no ApplVerID even when one is configured", ctx do
+      opts = Keyword.put(ctx.opts, :default_appl_ver_id, "7")
+
+      start_session(opts)
+      logon = await_message(&(Parser.extract_msg_type(&1) == "A"))
+
+      assert String.starts_with?(logon, "8=FIX.4.4")
+      refute String.contains?(logon, "1137=")
+    end
+
     test "records what it sent and received when asked to", ctx do
       FixAlchemy.MessageLog.enable(ctx.connection_id)
       on_exit(fn -> FixAlchemy.MessageLog.disable(ctx.connection_id) end)

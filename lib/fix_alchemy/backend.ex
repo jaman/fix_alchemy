@@ -618,7 +618,12 @@ defmodule FixAlchemy.Backend do
       %{id: :transport, label: "Transport", description: "Where the venue is reached"},
       %{id: :identity, label: "Identity", description: "Who the connection says it is"},
       %{id: :dictionary, label: "Dictionary", description: "The dialect messages are built in"},
-      %{id: :options, label: "Options", description: "Behaviour of every session"}
+      %{id: :options, label: "Options", description: "Behaviour of every session"},
+      %{
+        id: :historical,
+        label: "Historical Data",
+        description: "Where chart history is fetched from"
+      }
     ]
   end
 
@@ -712,6 +717,25 @@ defmodule FixAlchemy.Backend do
         label: "Sender Sub ID",
         required: false,
         description: "FIX SenderSubID (50), sent on every message when set"
+      },
+      %{
+        name: :historical_source,
+        type: :select,
+        group: :historical,
+        overridable: false,
+        label: "Historical Candles",
+        required: false,
+        options: [],
+        description: "Source for chart history; FIX itself carries no historical data"
+      },
+      %{
+        name: :historical_module,
+        type: :string,
+        group: :historical,
+        overridable: false,
+        label: "Historical Module",
+        required: false,
+        description: "Module implementing the historical-source behaviour, when source is Custom"
       },
       %{
         name: :target_sub_id,

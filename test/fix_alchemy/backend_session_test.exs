@@ -107,6 +107,55 @@ defmodule FixAlchemy.BackendSessionTest do
 
       refute_message(&(Parser.extract_msg_type(&1) in ["BE", "BB"]), 300)
     end
+
+    test "asks the venue for its instruments", ctx do
+      start_session(ctx.opts)
+      complete_logon(ctx.server)
+
+      request = await_message(&(Parser.extract_msg_type(&1) == "x"))
+      assert String.contains?(request, "559=4")
+      assert String.contains?(request, "320=")
+    end
+
+    test "asks for no instruments when the session declines them", ctx do
+      ctx.opts |> Keyword.put(:request_security_list, false) |> start_session()
+      complete_logon(ctx.server)
+
+      refute_message(&(Parser.extract_msg_type(&1) == "x"), 300)
+    end
+
+    test "announces the instruments the venue answers with", ctx do
+      Application.put_env(:fix_alchemy, :pubsub, __MODULE__.Relay)
+      on_exit(fn -> Application.delete_env(:fix_alchemy, :pubsub) end)
+
+      ctx.opts |> Keyword.put(:pubsub_module, self()) |> start_session()
+      complete_logon(ctx.server)
+      await_message(&(Parser.extract_msg_type(&1) == "x"))
+
+      FakeFixServer.send_raw(
+        ctx.server,
+        FakeFixServer.build("y", [{"146", "2"}, {"55", "EUR/USD"}, {"55", "USD/JPY"}])
+      )
+
+      connection_id = ctx.connection_id
+      topic = "instruments:#{connection_id}"
+
+      assert_receive {^topic, {:instruments_update, ^connection_id, instruments}}, 2000
+      assert "EUR/USD" in instruments
+      assert "USD/JPY" in instruments
+    end
+  end
+
+  defmodule Relay do
+    @moduledoc false
+
+    @behaviour FixAlchemy.PubSub
+
+    @impl FixAlchemy.PubSub
+    def broadcast(server, topic, message) do
+      send(server, {topic, message})
+      :ok
+    end
   end
 
   describe "market data" do
@@ -228,7 +277,6 @@ defmodule FixAlchemy.BackendSessionTest do
     test "tracks a working order from an ExecutionReport and drops it when filled", ctx do
       start_session(ctx.opts)
       complete_logon(ctx.server)
-      client = client_pid(ctx.connection_id)
 
       FakeFixServer.send_raw(
         ctx.server,

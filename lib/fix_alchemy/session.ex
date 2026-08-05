@@ -29,6 +29,24 @@ defmodule FixAlchemy.Session do
 
   alias FixAlchemy.Client
 
+  @doc """
+  Ask the venue for its instruments with a SecurityListRequest (`35=x`).
+
+  Sends nothing when the session was started with `request_security_list: false`.
+  The reply (`35=y`) is collected by `FixAlchemy.MarketData`; a venue that does
+  not serve security lists answers with a reject, which the engine records
+  against the message type and does not repeat.
+  """
+  @spec request_security_list(GenServer.server(), map()) :: :ok
+  def request_security_list(client, %{request_security_list: true}) do
+    Client.send_custom_message(
+      client,
+      {"x", [{320, "seclist_#{System.unique_integer([:positive])}"}, {559, "4"}]}
+    )
+  end
+
+  def request_security_list(_client, _state), do: :ok
+
   @doc "Message types this session subscribes to (default `[\"A\"]`)."
   @callback message_types() :: [binary()]
 
@@ -92,13 +110,15 @@ defmodule FixAlchemy.Session do
       def init_session(opts) do
         %{
           connection_id: Keyword.fetch!(opts, :connection_id),
-          session_name: Keyword.get(opts, :session_name, :trading)
+          session_name: Keyword.get(opts, :session_name, :trading),
+          request_security_list: Keyword.get(opts, :request_security_list, true)
         }
       end
 
       @impl FixAlchemy.Session
       def handle_fix("A", _raw, meta, state) do
         FixAlchemy.Client.ready(meta.client)
+        FixAlchemy.Session.request_security_list(meta.client, state)
         state
       end
 

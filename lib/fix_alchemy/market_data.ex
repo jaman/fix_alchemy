@@ -402,6 +402,12 @@ defmodule FixAlchemy.MarketData do
             "#{map_size(instruments)} known"
         )
 
+        Base.maybe_broadcast(
+          state.pubsub_module,
+          "instruments:#{state.connection_id}",
+          {:instruments_update, state.connection_id, Map.keys(instruments)}
+        )
+
         {:noreply, %{state | instruments: instruments}}
       end
 

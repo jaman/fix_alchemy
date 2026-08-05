@@ -218,32 +218,37 @@ defmodule FixAlchemy.Generator do
     fields_module = Module.concat(module_prefix, Fields)
     messages_module = Module.concat(module_prefix, Messages)
     groups_module = Module.concat(module_prefix, Groups)
+    meta_module = Module.concat(module_prefix, Meta)
 
     fields_source = generate_fields_module(fields_module, spec_data)
     groups_source = generate_groups_module(groups_module, spec_data)
     messages_source = generate_messages_module(messages_module, groups_module, spec_data)
+    meta_source = generate_meta_module(meta_module, spec_data)
 
     fields_file = Path.join(spec_dir, "fields.ex")
     groups_file = Path.join(spec_dir, "groups.ex")
     messages_file = Path.join(spec_dir, "messages.ex")
+    meta_file = Path.join(spec_dir, "meta.ex")
 
     File.write!(fields_file, fields_source)
     File.write!(groups_file, groups_source)
     File.write!(messages_file, messages_source)
+    File.write!(meta_file, meta_source)
 
-    [{^fields_module, _}, {^groups_module, _}, {^messages_module, _}] =
+    [{^fields_module, _}, {^groups_module, _}, {^messages_module, _}, {^meta_module, _}] =
       compiled =
       Code.compile_file(fields_file) ++
         Code.compile_file(groups_file) ++
-        Code.compile_file(messages_file)
+        Code.compile_file(messages_file) ++
+        Code.compile_file(meta_file)
 
     store_beams(compiled, spec_dir)
 
-    modules = [fields_module, groups_module, messages_module]
+    modules = [fields_module, groups_module, messages_module, meta_module]
 
     entry = %{
       modules: modules,
-      files: [fields_file, groups_file, messages_file],
+      files: [fields_file, groups_file, messages_file, meta_file],
       beam_dir: spec_dir,
       md5s: Enum.map(modules, & &1.module_info(:md5))
     }
@@ -276,6 +281,19 @@ defmodule FixAlchemy.Generator do
 
     File.mkdir_p!(Path.dirname(cache_path()))
     File.write!(cache_path(), :erlang.term_to_binary(updated_cache))
+  end
+
+  defp generate_meta_module(module_name, spec_data) do
+    """
+    defmodule #{inspect(module_name)} do
+      @moduledoc \"\"\"
+      What the dictionary says about itself.
+      \"\"\"
+
+      @doc "The BeginString (tag 8) this dictionary speaks."
+      def begin_string, do: #{inspect(FixAlchemy.SpecParser.begin_string(spec_data))}
+    end
+    """
   end
 
   defp generate_fields_module(module_name, spec_data) do

@@ -25,6 +25,25 @@ defmodule FixAlchemy.GeneratorTest do
     refute File.exists?("lib/fix_alchemy/generated")
   end
 
+  test "the generated spec reports the BeginString its dictionary declares" do
+    {:ok, modules} = Generator.generate(@spec_file)
+
+    assert part(modules, "Meta").begin_string() == "FIX.4.4"
+  end
+
+  test "a dictionary pair reports the transport's BeginString" do
+    dir = Path.join([__DIR__, "..", "..", "examples", "specs"])
+    pair = {Path.join(dir, "FIXT1.1.xml"), Path.join(dir, "FIX50SP2.xml")}
+
+    {:ok, modules} = Generator.generate(pair)
+
+    assert part(modules, "Meta").begin_string() == "FIXT.1.1"
+  end
+
+  defp part(modules, suffix) do
+    Enum.find(modules, &String.ends_with?(inspect(&1), "." <> suffix))
+  end
+
   test "cached second call returns the same modules without regenerating" do
     {:ok, modules} = Generator.generate(@spec_file)
 
@@ -35,14 +54,17 @@ defmodule FixAlchemy.GeneratorTest do
   end
 
   test "generated modules expose the current generator API" do
-    {:ok, [fields_module, _groups, messages_module]} = Generator.generate(@spec_file)
+    {:ok, modules} = Generator.generate(@spec_file)
+    fields_module = part(modules, "Fields")
+    messages_module = part(modules, "Messages")
 
     assert function_exported?(fields_module, :data_tag?, 1)
     assert function_exported?(messages_module, :has_data_fields?, 1)
   end
 
   test "generated fields expose the spec's enumerated values" do
-    {:ok, [fields_module, _groups, _messages]} = Generator.generate(@spec_file)
+    {:ok, modules} = Generator.generate(@spec_file)
+    fields_module = part(modules, "Fields")
 
     ord_types = fields_module.field_values("40")
     assert %{enum: "1", description: "MARKET"} in ord_types
@@ -59,7 +81,8 @@ defmodule FixAlchemy.GeneratorTest do
   end
 
   test "generated messages report which message types the spec defines" do
-    {:ok, [_fields, _groups, messages_module]} = Generator.generate(@spec_file)
+    {:ok, modules} = Generator.generate(@spec_file)
+    messages_module = part(modules, "Messages")
 
     assert messages_module.defined?("D")
     assert messages_module.defined?("A")

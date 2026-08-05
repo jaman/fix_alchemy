@@ -134,7 +134,7 @@ defmodule FixAlchemy.Engine do
       target_sub_id: Keyword.get(opts, :target_sub_id),
       spec_name: Keyword.get(opts, :spec_name),
       spec_modules: Keyword.fetch!(opts, :spec_modules),
-      fix_version: Keyword.get(opts, :fix_version) || "FIX.4.4",
+      fix_version: begin_string(opts),
       heartbeat_interval: Keyword.get(opts, :heartbeat_interval) || 30,
       sequence_recovery: Keyword.get(opts, :sequence_recovery, false),
       validate_inbound: Keyword.get(opts, :validate_inbound, false),
@@ -784,7 +784,7 @@ defmodule FixAlchemy.Engine do
 
   defp resolve_fields(engine, msg_type, fields) do
     if Enum.any?(fields, fn {tag, _value} -> is_atom(tag) end) do
-      [fields_module, _groups_module, messages_module] = engine.spec_modules
+      [fields_module, _groups_module, messages_module | _rest] = engine.spec_modules
       resolved = Enum.flat_map(fields, &resolve_field(&1, fields_module, msg_type, engine))
       warn_missing_required(engine, messages_module, msg_type, resolved)
       resolved
@@ -825,6 +825,22 @@ defmodule FixAlchemy.Engine do
   end
 
   defp present_value?(value), do: not (is_nil(value) or value == "")
+
+  defp begin_string(opts) do
+    case Keyword.get(opts, :fix_version) do
+      configured when is_binary(configured) and configured != "" -> configured
+      _from_dictionary -> opts |> Keyword.fetch!(:spec_modules) |> dictionary_begin_string()
+    end
+  end
+
+  defp dictionary_begin_string(spec_modules) do
+    spec_modules
+    |> Enum.find(&function_exported?(&1, :begin_string, 0))
+    |> case do
+      nil -> "FIX.4.4"
+      meta_module -> meta_module.begin_string()
+    end
+  end
 
   defp emit(engine, msg_type, fields, seq) do
     msg =

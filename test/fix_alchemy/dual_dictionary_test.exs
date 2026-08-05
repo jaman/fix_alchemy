@@ -36,7 +36,8 @@ defmodule FixAlchemy.DualDictionaryTest do
       assert modules == [
                FixAlchemy.Generated.Fixt11Fix50Sp2.Fields,
                FixAlchemy.Generated.Fixt11Fix50Sp2.Groups,
-               FixAlchemy.Generated.Fixt11Fix50Sp2.Messages
+               FixAlchemy.Generated.Fixt11Fix50Sp2.Messages,
+               FixAlchemy.Generated.Fixt11Fix50Sp2.Meta
              ]
     end
 
@@ -112,7 +113,7 @@ defmodule FixAlchemy.DualDictionaryTest do
     end
 
     test "resolves named fields and required fields from both dictionaries" do
-      {_spec_name, [fields_module, _groups, messages_module]} = fixt_session()
+      {_spec_name, [fields_module, _groups, messages_module, _meta]} = fixt_session()
 
       assert fields_module.name_to_tag(:cl_ord_id) == "11"
       assert fields_module.name_to_tag(:ord_type) == "40"
@@ -127,7 +128,7 @@ defmodule FixAlchemy.DualDictionaryTest do
     end
 
     test "keeps the session layer's field definitions and gains the application enums" do
-      {_spec_name, [fields_module, _groups, _messages]} = fixt_session()
+      {_spec_name, [fields_module, _groups, _messages, _meta]} = fixt_session()
 
       session_statuses = fields_module.field_values("1409")
 
@@ -149,6 +150,32 @@ defmodule FixAlchemy.DualDictionaryTest do
       assert messages == [logon, heartbeat]
       assert buffer == partial
       assert Parser.checksum_valid?(logon)
+    end
+
+    test "a session states the begin string its dictionary declares, unconfigured" do
+      {:ok, server} = FakeFixServer.start_link(self())
+      connection_id = "dual_#{System.unique_integer([:positive])}"
+
+      opts = [
+        connection_id: connection_id,
+        host: "127.0.0.1",
+        port: FakeFixServer.port(server),
+        username: "user",
+        password: "pass",
+        sender_comp_id: "TESTCLIENT",
+        target_comp_id: "FAKE",
+        user_on_login: true,
+        heartbeat_interval: 1,
+        default_appl_ver_id: "9",
+        spec_file: @transport_spec,
+        app_spec_file: @application_spec
+      ]
+
+      start_supervised!({SessionSupervisor, opts}, restart: :temporary)
+      assert_receive :fix_server_connected, 2000
+
+      logon = await_message(&(Parser.extract_msg_type(&1) == "A"))
+      assert String.starts_with?(logon, "8=FIXT.1.1")
     end
   end
 
@@ -312,12 +339,13 @@ defmodule FixAlchemy.DualDictionaryTest do
       assert modules == [
                FixAlchemy.Generated.Fix44.Fields,
                FixAlchemy.Generated.Fix44.Groups,
-               FixAlchemy.Generated.Fix44.Messages
+               FixAlchemy.Generated.Fix44.Messages,
+               FixAlchemy.Generated.Fix44.Meta
              ]
 
       assert Generator.spec_name(@versioned_spec) == "fix44"
 
-      [fields_module, _groups, messages_module] = modules
+      [fields_module, _groups, messages_module, _meta] = modules
 
       assert messages_module.defined?("D")
       assert messages_module.defined?("A")

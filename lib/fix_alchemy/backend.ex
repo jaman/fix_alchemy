@@ -769,8 +769,8 @@ defmodule FixAlchemy.Backend do
         group: :dictionary,
         label: "FIX Version",
         required: false,
-        default: "FIX.4.4",
         options: [
+          %{label: "From the dictionary", value: ""},
           %{label: "FIX.4.0", value: "FIX.4.0"},
           %{label: "FIX.4.1", value: "FIX.4.1"},
           %{label: "FIX.4.2", value: "FIX.4.2"},
@@ -778,7 +778,8 @@ defmodule FixAlchemy.Backend do
           %{label: "FIX.4.4", value: "FIX.4.4"},
           %{label: "FIXT.1.1 (FIX 5.0 and later)", value: "FIXT.1.1"}
         ],
-        description: "BeginString (8) sent on every message; must match the venue's session"
+        description:
+          "BeginString (8) sent on every message. Left unset, the dictionary's own version is sent; set this only to override a dictionary that disagrees with the venue."
       },
       %{
         name: :default_appl_ver_id,
@@ -787,11 +788,13 @@ defmodule FixAlchemy.Backend do
         label: "Default ApplVerID",
         required: false,
         options: [
+          %{label: "None", value: ""},
           %{label: "FIX.5.0", value: "7"},
           %{label: "FIX.5.0SP1", value: "8"},
           %{label: "FIX.5.0SP2", value: "9"}
         ],
-        description: "DefaultApplVerID (1137), sent on Logon when the version is FIXT.1.1"
+        description:
+          "DefaultApplVerID (1137), sent on Logon only when the BeginString is FIXT.1.1. A versioned session leaves this unset."
       },
       %{
         name: :fix_spec_path,

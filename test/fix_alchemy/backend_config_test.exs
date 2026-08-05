@@ -31,6 +31,21 @@ defmodule FixAlchemy.BackendConfigTest do
     assert Enum.any?(Backend.default_groups(), &(&1.id == :historical))
   end
 
+  test "no optional choice starts on a value that would be sent unasked" do
+    for field <- Backend.default_fields(),
+        field.type == :select,
+        field.required == false,
+        options = Map.get(field, :options, []),
+        options != [] do
+      assert hd(options).value == "",
+             "#{field.name} offers #{inspect(hd(options).value)} first, which a form submits when the user chooses nothing"
+    end
+  end
+
+  test "the FIX version is taken from the dictionary unless overridden" do
+    refute Map.has_key?(field(:fix_version), :default)
+  end
+
   test "every field belongs to a declared group" do
     declared = MapSet.new(Backend.default_groups(), & &1.id)
 

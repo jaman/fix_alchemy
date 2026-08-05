@@ -372,7 +372,7 @@ defmodule FixAlchemy.Client do
 
   @impl true
   def handle_call(:get_capabilities, _from, state) do
-    [fields_module, _groups_module, messages_module] = state.engine.spec_modules
+    [fields_module, _groups_module, messages_module | _rest] = state.engine.spec_modules
     {:reply, FixAlchemy.Capabilities.from_spec(fields_module, messages_module), state}
   end
 

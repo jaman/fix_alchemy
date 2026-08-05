@@ -10,6 +10,29 @@ defmodule FixAlchemy.SpecParserTest do
       {:ok, spec} = SpecParser.parse_spec_file(@spec_file)
       assert spec.version.major == "4"
       assert spec.version.minor == "4"
+      assert spec.version.type == "FIX"
+    end
+
+    test "the dictionary states the BeginString it speaks" do
+      {:ok, spec} = SpecParser.parse_spec_file(@spec_file)
+      assert SpecParser.begin_string(spec) == "FIX.4.4"
+    end
+
+    test "a transport dictionary states its own BeginString" do
+      transport = Path.join([__DIR__, "..", "..", "examples", "specs", "FIXT1.1.xml"])
+      {:ok, spec} = SpecParser.parse_spec_file(transport)
+
+      assert spec.version.type == "FIXT"
+      assert SpecParser.begin_string(spec) == "FIXT.1.1"
+    end
+
+    test "a merged spec keeps the transport dictionary's BeginString" do
+      dir = Path.join([__DIR__, "..", "..", "examples", "specs"])
+      {:ok, transport} = SpecParser.parse_spec_file(Path.join(dir, "FIXT1.1.xml"))
+      {:ok, application} = SpecParser.parse_spec_file(Path.join(dir, "FIX50SP2.xml"))
+
+      assert transport |> SpecParser.merge(application) |> SpecParser.begin_string() ==
+               "FIXT.1.1"
     end
 
     test "extracts field definitions" do

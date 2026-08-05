@@ -37,7 +37,7 @@ defmodule FixAlchemy.SpecParser do
   """
 
   @type spec_data :: %{
-          version: %{major: binary(), minor: binary()},
+          version: %{type: binary(), major: binary(), minor: binary()},
           fields: %{binary() => %{name: binary(), type: binary(), enums: list()}},
           message_types: %{binary() => %{name: binary(), category: binary(), structure: list()}},
           components: %{binary() => list()},
@@ -45,6 +45,23 @@ defmodule FixAlchemy.SpecParser do
           header: list(),
           trailer: list()
         }
+
+  @doc """
+  The BeginString (tag 8) the dictionary declares, as `type.major.minor`.
+
+  Reads the root `<fix>` element's attributes, so `FIX44.xml` gives `"FIX.4.4"`
+  and `FIXT1.1.xml` gives `"FIXT.1.1"`. A merged spec reports the transport
+  dictionary's, which is the one that goes on the wire.
+
+  ## Examples
+
+      iex> {:ok, spec} = SpecParser.parse_spec_file("FIX44.xml")
+      iex> SpecParser.begin_string(spec)
+      "FIX.4.4"
+  """
+  @spec begin_string(spec_data()) :: binary()
+  def begin_string(%{version: %{type: type, major: major, minor: minor}}),
+    do: "#{type}.#{major}.#{minor}"
 
   @doc """
   Merge a transport dictionary with an application dictionary into one spec.
@@ -120,9 +137,11 @@ defmodule FixAlchemy.SpecParser do
   end
 
   defp extract_version(xml) do
-    major = get_attribute(xml, "major")
-    minor = get_attribute(xml, "minor")
-    %{major: major, minor: minor}
+    %{
+      type: get_attribute(xml, "type") || "FIX",
+      major: get_attribute(xml, "major"),
+      minor: get_attribute(xml, "minor")
+    }
   end
 
   defp extract_fields(xml) do

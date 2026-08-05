@@ -7,7 +7,7 @@ defmodule FixAlchemy.CapabilitiesTest do
   @spec_file Path.join([__DIR__, "..", "..", "examples", "specs", "FIX44.xml"])
 
   setup do
-    {:ok, [fields_module, _groups, messages_module]} = Generator.generate(@spec_file)
+    {:ok, [fields_module, _groups, messages_module | _rest]} = Generator.generate(@spec_file)
     {:ok, fields: fields_module, messages: messages_module}
   end
 

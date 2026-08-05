@@ -15,10 +15,15 @@ defmodule FixAlchemy.Orders do
     "0" => :new,
     "1" => :partially_filled,
     "2" => :filled,
+    "3" => :done_for_day,
     "4" => :cancelled,
+    "5" => :replaced,
     "6" => :pending_cancel,
+    "7" => :stopped,
     "8" => :rejected,
+    "9" => :suspended,
     "A" => :pending_new,
+    "C" => :expired,
     "E" => :pending_replace
   }
 

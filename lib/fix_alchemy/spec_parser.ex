@@ -41,8 +41,40 @@ defmodule FixAlchemy.SpecParser do
           fields: %{binary() => %{name: binary(), type: binary(), enums: list()}},
           message_types: %{binary() => %{name: binary(), category: binary(), structure: list()}},
           components: %{binary() => list()},
-          groups: %{binary() => list()}
+          groups: %{binary() => list()},
+          header: list(),
+          trailer: list()
         }
+
+  @doc """
+  Merge a transport dictionary with an application dictionary into one spec.
+
+  The transport dictionary (`FIXT1.1.xml`) defines the session layer and the
+  application dictionary (`FIX50SP2.xml` and its siblings) the business layer,
+  so every field, message type, component and group the transport dictionary
+  declares is kept as declared, and the application dictionary supplies every
+  key the transport dictionary leaves undefined.
+
+  A field both dictionaries declare keeps the transport dictionary's name and
+  type, and carries the values of both dictionaries, the transport's first,
+  deduplicated by value. The merged version is the transport dictionary's,
+  which is the version carried in BeginString.
+  """
+  @spec merge(spec_data(), spec_data()) :: spec_data()
+  def merge(transport, application) do
+    %{
+      version: transport.version,
+      fields: merge_fields(transport.fields, application.fields),
+      message_types: Map.merge(application.message_types, transport.message_types),
+      components: Map.merge(application.components, transport.components),
+      groups: Map.merge(application.groups, transport.groups),
+      header: pick_structure(transport.header, application.header),
+      trailer: pick_structure(transport.trailer, application.trailer)
+    }
+  end
+
+  defp pick_structure([], application_structure), do: application_structure
+  defp pick_structure(transport_structure, _application_structure), do: transport_structure
 
   @doc """
   Parse a FIX spec XML file, given an absolute or relative `path`, into structured data.
@@ -62,10 +94,29 @@ defmodule FixAlchemy.SpecParser do
        fields: fields,
        message_types: message_types,
        components: components,
-       groups: %{}
+       groups: %{},
+       header: extract_envelope(xml, ~c"/fix/header"),
+       trailer: extract_envelope(xml, ~c"/fix/trailer")
      }}
   rescue
     e -> {:error, e}
+  end
+
+  defp extract_envelope(xml, xpath) do
+    case :xmerl_xpath.string(xpath, xml) do
+      [element | _rest] -> extract_message_structure(element)
+      [] -> []
+    end
+  end
+
+  defp merge_fields(transport_fields, application_fields) do
+    Map.merge(application_fields, transport_fields, fn _tag, application_field, transport_field ->
+      %{transport_field | enums: merge_enums(transport_field.enums, application_field.enums)}
+    end)
+  end
+
+  defp merge_enums(transport_enums, application_enums) do
+    Enum.uniq_by(transport_enums ++ application_enums, & &1.enum)
   end
 
   defp extract_version(xml) do

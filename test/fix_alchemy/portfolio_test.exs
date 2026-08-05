@@ -3,20 +3,34 @@ defmodule FixAlchemy.PortfolioTest do
 
   alias FixAlchemy.Portfolio
 
-  @spec_file Path.join([__DIR__, "..", "..", "priv", "specs", "FIX44.xml"])
+  @spec_file Path.join([__DIR__, "..", "..", "examples", "specs", "FIX44.xml"])
   @soh <<1>>
+
+  defmodule BlotterPortfolio do
+    @moduledoc false
+
+    use FixAlchemy.Portfolio
+
+    @impl FixAlchemy.Portfolio
+    def subscribed_types, do: super() ++ ["AE"]
+
+    @impl FixAlchemy.Portfolio
+    def handle_message("AE", raw, _meta, state) do
+      trade = raw |> FixAlchemy.Portfolio.decode(state) |> Map.delete(:raw)
+      update_in(state.extra, &Map.update(&1, :trades, [trade], fn ts -> [trade | ts] end))
+    end
+
+    def handle_message(type, raw, meta, state), do: super(type, raw, meta, state)
+  end
 
   setup do
     connection_id = "portfolio_#{System.unique_integer([:positive])}"
 
-    opts = [
-      connection_id: connection_id,
-      session_type: :trading,
-      account: "ACC1",
-      spec_file: @spec_file
-    ]
+    start_supervised!(
+      {BlotterPortfolio,
+       [connection_id: connection_id, session_name: :trading, spec_file: @spec_file]}
+    )
 
-    start_supervised!({Portfolio, opts})
     {:ok, connection_id: connection_id}
   end
 
@@ -31,93 +45,52 @@ defmodule FixAlchemy.PortfolioTest do
     framed <> "10=#{FixAlchemy.Parser.calculate_checksum(framed)}#{@soh}"
   end
 
-  defp dispatch_and_sync(connection_id, msg_type, fields) do
-    Portfolio.dispatch(connection_id, :trading, msg_type, build_message(msg_type, fields))
-    Portfolio.get_positions(connection_id, :trading)
+  defp feed(connection_id, msg_type, fields) do
+    [{pid, _}] = Registry.lookup(FixAlchemy.Registry, {connection_id, :trading, :portfolio})
+    send(pid, {:fix, msg_type, build_message(msg_type, fields), %{}})
   end
 
-  describe "position reports (AP)" do
-    test "stores a long position keyed by position id", %{connection_id: connection_id} do
-      positions =
-        dispatch_and_sync(connection_id, "AP", [
-          {"55", "EUR/USD"},
-          {"721", "P1"},
-          {"704", "1000"},
-          {"730", "1.0850"}
-        ])
-
-      assert %{"P1" => position} = positions
-      assert position.symbol == "EUR/USD"
-      assert position.size == "1000"
-      assert position.side == :buy
+  describe "adapter state in :extra" do
+    test "defaults to an empty map", %{connection_id: connection_id} do
+      assert Portfolio.get_extra(connection_id, :trading) == %{}
+      assert Portfolio.get_extra(connection_id, :trading, :trades) == nil
     end
 
-    test "removes a position when quantity reaches zero", %{connection_id: connection_id} do
-      dispatch_and_sync(connection_id, "AP", [{"55", "EUR/USD"}, {"721", "P1"}, {"704", "1000"}])
-
-      positions =
-        dispatch_and_sync(connection_id, "AP", [{"55", "EUR/USD"}, {"721", "P1"}, {"704", "0"}])
-
-      assert positions == %{}
-    end
-  end
-
-  describe "execution reports (8)" do
-    test "caches an active order and drops it once filled", %{connection_id: connection_id} do
-      Portfolio.dispatch(
-        connection_id,
-        :trading,
-        "8",
-        build_message("8", [
-          {"11", "ORD1"},
-          {"39", "0"},
-          {"150", "0"},
-          {"151", "1000"},
-          {"55", "EUR/USD"},
-          {"54", "1"}
-        ])
-      )
-
-      assert %{"ORD1" => _order} = Portfolio.get_orders(connection_id, :trading)
-
-      Portfolio.dispatch(
-        connection_id,
-        :trading,
-        "8",
-        build_message("8", [
-          {"11", "ORD1"},
-          {"39", "2"},
-          {"150", "F"},
-          {"151", "0"},
-          {"14", "1000"},
-          {"6", "1.0850"},
-          {"55", "EUR/USD"},
-          {"54", "1"}
-        ])
-      )
-
-      assert Portfolio.get_orders(connection_id, :trading) == %{}
-    end
-  end
-
-  describe "collateral (BA)" do
-    test "stores collateral and account from a collateral report", %{
+    test "an adapter accumulates its own state the base does not model", %{
       connection_id: connection_id
     } do
-      Portfolio.dispatch(
-        connection_id,
-        :trading,
-        "BA",
-        build_message("BA", [{"1", "DISCOVERED_ACC"}, {"922", "10000"}])
-      )
+      feed(connection_id, "AE", [{"55", "EUR/USD"}, {"32", "1000"}, {"31", "1.0850"}])
+      feed(connection_id, "AE", [{"55", "GBP/USD"}, {"32", "2000"}, {"31", "1.2700"}])
 
-      collateral = Portfolio.get_collateral(connection_id, :trading)
+      trades = Portfolio.get_extra(connection_id, :trading, :trades)
 
-      assert collateral.account == "DISCOVERED_ACC"
+      assert length(trades) == 2
+      assert Enum.map(trades, & &1.symbol) == ["GBP/USD", "EUR/USD"]
+      assert Portfolio.get_extra(connection_id, :trading) |> Map.keys() == [:trades]
+    end
 
-      summary = Portfolio.get_account_summary(connection_id, :trading)
-      assert summary.account_id == "DISCOVERED_ACC"
-      assert summary.balance == 10_000.0
+    test "adapter state does not disturb the base's own state", %{connection_id: connection_id} do
+      feed(connection_id, "AE", [{"55", "EUR/USD"}, {"32", "1000"}])
+
+      assert Portfolio.get_positions(connection_id, :trading) == %{}
+      assert Portfolio.get_orders(connection_id, :trading) == %{}
+      assert Portfolio.get_account_summary(connection_id, :trading) == nil
+    end
+
+    test "the base still tracks orders alongside adapter state", %{connection_id: connection_id} do
+      feed(connection_id, "8", [
+        {"11", "ORD1"},
+        {"39", "0"},
+        {"150", "0"},
+        {"151", "1000"},
+        {"55", "EUR/USD"},
+        {"54", "1"}
+      ])
+
+      feed(connection_id, "AE", [{"55", "EUR/USD"}, {"32", "1000"}])
+
+      assert %{"ORD1" => _order} = Portfolio.get_orders(connection_id, :trading)
+      assert [_trade] = Portfolio.get_extra(connection_id, :trading, :trades)
     end
   end
 end

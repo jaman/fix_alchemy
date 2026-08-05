@@ -4,7 +4,7 @@ defmodule FixAlchemy.CapabilitiesTest do
   alias FixAlchemy.Capabilities
   alias FixAlchemy.Generator
 
-  @spec_file Path.join([__DIR__, "..", "..", "priv", "specs", "FIX44.xml"])
+  @spec_file Path.join([__DIR__, "..", "..", "examples", "specs", "FIX44.xml"])
 
   setup do
     {:ok, [fields_module, _groups, messages_module]} = Generator.generate(@spec_file)

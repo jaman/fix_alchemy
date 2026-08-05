@@ -33,46 +33,70 @@ defmodule FixAlchemy.Parser do
   @max_body_length 100_000_000
 
   @doc """
-  Initialize generated parser modules from a FIX spec file.
+  Initialize generated parser modules from the session's FIX dictionaries.
 
-  Parses the FIX specification XML file and generates spec-specific modules
-  for field and message type lookups.
+  Parses the dictionary XML and generates the modules used for field and
+  message type lookups. A FIX 5.0 or later session splits its dictionary in
+  two: `:spec_file` is then the FIXT transport dictionary, which defines the
+  session layer only, and `:app_spec_file` the application dictionary that
+  defines the business messages. Both are generated into one module set, the
+  transport dictionary defining the session layer and the application
+  dictionary everything else.
 
   ## Options
-    * `:spec_file` - Path to FIX spec XML file. If not provided, reads from
-      Application config `:fix_alchemy, :spec_file`. Required.
+    * `:spec_file` - Path to the FIX dictionary XML. Falls back to
+      `config :fix_alchemy, :spec_file`, then to the `FIX_SPEC_FILE`
+      environment variable. Required.
+    * `:app_spec_file` - Path to the application dictionary XML, required
+      when `:spec_file` is a FIXT transport dictionary. Falls back to
+      `config :fix_alchemy, :app_spec_file`, then to the `FIX_APP_SPEC_FILE`
+      environment variable.
 
   ## Returns
     * `{spec_name, modules}` - Spec name for lookups and generated modules
 
   ## Raises
-    * Raises if no spec file is configured or if parsing fails
+    * Raises if no dictionary is configured, if a configured file is missing,
+      or if parsing fails
 
   ## Examples
 
       iex> {spec_name, modules} = FixAlchemy.Parser.init(spec_file: "FIX44.xml")
+      iex> {spec_name, modules} =
+      ...>   FixAlchemy.Parser.init(spec_file: "FIXT1.1.xml", app_spec_file: "FIX50SP2.xml")
   """
   @spec init(keyword()) :: {binary(), [module()]}
   def init(opts \\ []) do
-    spec_file =
-      opts[:spec_file] ||
-        Application.get_env(:fix_alchemy, :spec_file) ||
-        System.get_env("FIX_SPEC_FILE") ||
-        raise """
-        FIX spec file required. Configure via:
-        1. Option: Parser.init(spec_file: "path/to/spec.xml")
-        2. Config: config :fix_alchemy, spec_file: "path/to/spec.xml"
-        3. Env var: FIX_SPEC_FILE=path/to/spec.xml
-        """
+    source = spec_source(opts)
 
-    {:ok, modules} = FixAlchemy.Generator.generate(spec_file)
+    {:ok, modules} = FixAlchemy.Generator.generate(source)
 
-    spec_name =
-      spec_file
-      |> Path.basename(".xml")
-      |> Macro.underscore()
+    {FixAlchemy.Generator.spec_name(source), modules}
+  end
 
-    {spec_name, modules}
+  defp spec_source(opts) do
+    case app_spec_file(opts) do
+      nil -> spec_file(opts)
+      application -> {spec_file(opts), application}
+    end
+  end
+
+  defp spec_file(opts) do
+    opts[:spec_file] ||
+      Application.get_env(:fix_alchemy, :spec_file) ||
+      System.get_env("FIX_SPEC_FILE") ||
+      raise """
+      FIX spec file required. Configure via:
+      1. Option: Parser.init(spec_file: "path/to/spec.xml")
+      2. Config: config :fix_alchemy, spec_file: "path/to/spec.xml"
+      3. Env var: FIX_SPEC_FILE=path/to/spec.xml
+      """
+  end
+
+  defp app_spec_file(opts) do
+    opts[:app_spec_file] ||
+      Application.get_env(:fix_alchemy, :app_spec_file) ||
+      System.get_env("FIX_APP_SPEC_FILE")
   end
 
   @doc """

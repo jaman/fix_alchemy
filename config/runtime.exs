@@ -11,4 +11,10 @@ if config_env() in [:dev, :test, :prod] do
   if spec_file do
     config :fix_alchemy, spec_file: spec_file
   end
+
+  app_spec_file = System.get_env("FIX_APP_SPEC_FILE")
+
+  if app_spec_file do
+    config :fix_alchemy, app_spec_file: app_spec_file
+  end
 end

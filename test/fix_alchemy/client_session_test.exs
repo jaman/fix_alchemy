@@ -6,7 +6,7 @@ defmodule FixAlchemy.ClientSessionTest do
   alias FixAlchemy.Parser
   alias FixAlchemy.SessionSupervisor
 
-  @spec_file Path.join([__DIR__, "..", "..", "priv", "specs", "FIX44.xml"])
+  @spec_file Path.join([__DIR__, "..", "..", "examples", "specs", "FIX44.xml"])
   @soh <<1>>
 
   setup do
@@ -22,11 +22,9 @@ defmodule FixAlchemy.ClientSessionTest do
       password: "pass",
       sender_comp_id: "TESTCLIENT",
       target_comp_id: "FAKE",
-      account: "ACC1",
       user_on_login: true,
       heartbeat_interval: 1,
-      spec_file: @spec_file,
-      handlers: [FixAlchemy.MarketData, FixAlchemy.Portfolio]
+      spec_file: @spec_file
     ]
 
     {:ok, server: server, opts: opts, connection_id: connection_id}
@@ -41,6 +39,12 @@ defmodule FixAlchemy.ClientSessionTest do
   defp client_pid(connection_id) do
     [{pid, _}] = Registry.lookup(FixAlchemy.Registry, {connection_id, :trading})
     pid
+  end
+
+  defp subscribe(client, type, value \\ :all, opts \\ []) do
+    :ok = Client.subscribe(client, self(), type, value, opts)
+    _synced = Client.session_key(client)
+    :ok
   end
 
   defp complete_logon(server) do
@@ -82,20 +86,6 @@ defmodule FixAlchemy.ClientSessionTest do
     end
   end
 
-  defp eventually(fun, attempts \\ 60) do
-    case {fun.(), attempts} do
-      {true, _} ->
-        :ok
-
-      {false, 0} ->
-        flunk("condition never became true")
-
-      {false, _} ->
-        Process.sleep(50)
-        eventually(fun, attempts - 1)
-    end
-  end
-
   describe "logon" do
     test "omits optional fields with nil values instead of sending empty tags", ctx do
       start_session(ctx.opts)
@@ -104,6 +94,68 @@ defmodule FixAlchemy.ClientSessionTest do
       refute String.contains?(logon, "57=")
       refute String.contains?(logon, "=" <> @soh)
       assert String.contains?(logon, "553=user")
+    end
+
+    test "logs on to a venue that has no username", ctx do
+      opts = ctx.opts |> Keyword.delete(:username) |> Keyword.delete(:password)
+
+      start_session(opts)
+      logon = await_message(&(Parser.extract_msg_type(&1) == "A"))
+
+      assert Parser.extract_msg_type(logon) == "A"
+      refute String.contains?(logon, "553=")
+      refute String.contains?(logon, "554=")
+    end
+
+    test "declares DefaultApplVerID on a FIXT session", ctx do
+      opts = Keyword.merge(ctx.opts, fix_version: "FIXT.1.1", default_appl_ver_id: "9")
+
+      start_session(opts)
+      logon = await_message(&(Parser.extract_msg_type(&1) == "A"))
+
+      assert String.starts_with?(logon, "8=FIXT.1.1")
+      assert {"1137", "9"} in Parser.split_fields(logon)
+    end
+
+    test "a versioned session declares no ApplVerID", ctx do
+      start_session(ctx.opts)
+      logon = await_message(&(Parser.extract_msg_type(&1) == "A"))
+
+      assert String.starts_with?(logon, "8=FIX.4.4")
+      refute String.contains?(logon, "1137=")
+    end
+
+    test "records what it sent and received when asked to", ctx do
+      FixAlchemy.MessageLog.enable(ctx.connection_id)
+      on_exit(fn -> FixAlchemy.MessageLog.disable(ctx.connection_id) end)
+
+      start_session(ctx.opts)
+      complete_logon(ctx.server)
+
+      eventually_logged = fn ->
+        entries = FixAlchemy.MessageLog.entries(ctx.connection_id)
+
+        Enum.any?(entries, &(&1.direction == :out)) and
+          Enum.any?(entries, &(&1.direction == :in))
+      end
+
+      assert Enum.any?(1..40, fn _ ->
+               if eventually_logged.(), do: true, else: Process.sleep(50) && false
+             end)
+    end
+
+    test "ignores extra connection options that belong to other concerns", ctx do
+      opts =
+        Keyword.merge(ctx.opts,
+          historical_source: "fxcm_fxlite",
+          fxlite_connection: "Real",
+          base_currency: "USD"
+        )
+
+      start_session(opts)
+      logon = await_message(&(Parser.extract_msg_type(&1) == "A"))
+
+      assert Parser.extract_msg_type(logon) == "A"
     end
   end
 
@@ -144,309 +196,241 @@ defmodule FixAlchemy.ClientSessionTest do
     end
   end
 
-  describe "message routing" do
-    test "market data updates land in the MarketData process", ctx do
+  describe "dispatch bus" do
+    test "delivers every message of a subscribed type", ctx do
       start_session(ctx.opts)
       complete_logon(ctx.server)
       client = client_pid(ctx.connection_id)
+      subscribe(client, "W")
 
-      md_update =
-        FakeFixServer.build("X", [
-          {"268", "2"},
-          {"279", "1"},
-          {"269", "0"},
-          {"55", "EUR/USD"},
-          {"270", "1.0828"},
-          {"279", "1"},
-          {"269", "1"},
-          {"55", "EUR/USD"},
-          {"270", "1.0829"}
-        ])
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("W", [{"55", "EUR/USD"}]))
 
-      FakeFixServer.send_raw(ctx.server, md_update)
-
-      eventually(fn ->
-        case Client.get_instrument(client, "EUR/USD") do
-          %{bid: "1.0828", ask: "1.0829"} -> true
-          _ -> false
-        end
-      end)
+      assert_receive {:fix, "W", raw, meta}, 2000
+      assert String.contains?(raw, "55=EUR/USD")
+      assert meta.connection_id == ctx.connection_id
+      assert meta.session_name == :trading
+      assert {"55", "EUR/USD"} in meta.fields
     end
 
-    test "a bracket order goes out as one contingency list (35=E)", ctx do
+    test "an exact key subscription delivers only the matching value", ctx do
       start_session(ctx.opts)
       complete_logon(ctx.server)
       client = client_pid(ctx.connection_id)
+      subscribe(client, "W", "EUR/USD")
 
-      :ok =
-        Client.bracket_order(client, "EUR/USD", 1000, :buy,
-          stop_loss: 1.1300,
-          take_profit: 1.1500
-        )
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("W", [{"55", "GBP/USD"}]))
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("W", [{"55", "EUR/USD"}]))
 
-      list = await_message(&(Parser.extract_msg_type(&1) == "E"))
-      fields = Parser.split_fields(list)
-
-      assert {"1385", "3"} in fields
-      assert {"68", "3"} in fields
-      assert {"73", "3"} in fields
-
-      assert fields |> Enum.count(&match?({"11", _}, &1)) == 3
-      assert fields |> Enum.filter(&match?({"583", _}, &1)) |> Enum.uniq() |> length() == 1
-
-      sides = for {"54", side} <- fields, do: side
-      assert sides == ["1", "2", "2"]
-
-      assert {"99", "1.13"} in fields
-      assert {"44", "1.15"} in fields
+      assert_receive {:fix, "W", raw, _meta}, 2000
+      assert String.contains?(raw, "55=EUR/USD")
+      refute_receive {:fix, "W", _other, _}, 200
     end
 
-    test "attaching protection to a position sends an OCO pair referencing the position", ctx do
+    test "a predicate subscription delivers only when the value satisfies it", ctx do
       start_session(ctx.opts)
       complete_logon(ctx.server)
       client = client_pid(ctx.connection_id)
+      subscribe(client, "8", :all, tag: 271, where: &(String.to_integer(&1) > 10_000))
 
-      position = %{symbol: "EUR/USD", quantity: 1000, side: :buy, pos_id: "74615492"}
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("8", [{"271", "500"}]))
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("8", [{"271", "50000"}]))
 
-      :ok =
-        Client.attach_protection(client, position,
-          stop_loss: 1.1300,
-          take_profit: 1.1500
-        )
-
-      list = await_message(&(Parser.extract_msg_type(&1) == "E"))
-      fields = Parser.split_fields(list)
-
-      assert {"1385", "1"} in fields
-      assert {"68", "2"} in fields
-      assert fields |> Enum.count(&match?({"9041", "74615492"}, &1)) == 2
-      assert fields |> Enum.count(&match?({"77", "C"}, &1)) == 2
-      assert for({"54", side} <- fields, do: side) == ["2", "2"]
+      assert_receive {:fix, "8", raw, _meta}, 2000
+      assert String.contains?(raw, "271=50000")
+      refute_receive {:fix, "8", _other, _}, 200
     end
 
-    test "protection with only a stop loss goes out as a single closing order", ctx do
+    test "an unsubscribed type is dropped after the type scan", ctx do
+      start_session(ctx.opts)
+      complete_logon(ctx.server)
+      client = client_pid(ctx.connection_id)
+      subscribe(client, "W")
+
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("y", [{"55", "EUR/USD"}]))
+
+      refute_receive {:fix, "y", _raw, _}, 300
+    end
+
+    test "a subscription is pruned when its subscriber exits", ctx do
       start_session(ctx.opts)
       complete_logon(ctx.server)
       client = client_pid(ctx.connection_id)
 
-      position = %{symbol: "EUR/USD", quantity: 1000, side: :sell, pos_id: "74615493"}
+      test_pid = self()
 
-      :ok = Client.attach_protection(client, position, stop_loss: 1.1500)
+      subscriber =
+        spawn(fn ->
+          Client.subscribe(client, self(), "W")
+          send(test_pid, :subscribed)
+          receive do: (:stop -> :ok)
+        end)
+
+      assert_receive :subscribed, 1000
+      _synced = Client.session_key(client)
+      ref = Process.monitor(subscriber)
+      send(subscriber, :stop)
+      assert_receive {:DOWN, ^ref, :process, _, _}, 1000
+      _synced = Client.session_key(client)
+
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("W", [{"55", "EUR/USD"}]))
+      refute_receive {:fix, "W", _raw, _}, 300
+    end
+  end
+
+  describe "logon-persistent sends" do
+    test "a registered message is sent on logon and re-sent on each logon", ctx do
+      start_session(ctx.opts)
+      client = client_pid(ctx.connection_id)
+
+      Client.register_logon_send(client, :probe, {"V", [{262, "P"}, {55, "EUR/USD"}]})
+      _synced = Client.session_key(client)
+      complete_logon(ctx.server)
+
+      first = await_message(&(Parser.extract_msg_type(&1) == "V"))
+      assert String.contains?(first, "55=EUR/USD")
+
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("A", [{"98", "0"}, {"108", "1"}]))
+      resend = await_message(&(Parser.extract_msg_type(&1) == "V"))
+      assert String.contains?(resend, "55=EUR/USD")
+    end
+
+    test "registering while logged in sends immediately; cancel stops re-sending", ctx do
+      start_session(ctx.opts)
+      complete_logon(ctx.server)
+      client = client_pid(ctx.connection_id)
+
+      Client.register_logon_send(client, :probe, {"V", [{262, "P"}, {55, "GBP/USD"}]})
+      sent = await_message(&(Parser.extract_msg_type(&1) == "V"))
+      assert String.contains?(sent, "55=GBP/USD")
+
+      Client.cancel_logon_send(client, :probe)
+      _synced = Client.session_key(client)
+
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("A", [{"98", "0"}, {"108", "1"}]))
+      refute_message(&(Parser.extract_msg_type(&1) == "V"), 300)
+    end
+  end
+
+  describe "spec-driven outbound fields" do
+    test "named field keys resolve to their tags via the spec", ctx do
+      start_session(ctx.opts)
+      complete_logon(ctx.server)
+      client = client_pid(ctx.connection_id)
+
+      Client.send_custom_message(
+        client,
+        {"D", [{:symbol, "EUR/USD"}, {:side, "1"}, {:order_qty, "1000"}]}
+      )
 
       order = await_message(&(Parser.extract_msg_type(&1) == "D"))
       fields = Parser.split_fields(order)
 
-      assert {"40", "3"} in fields
-      assert {"99", "1.15"} in fields
+      assert {"55", "EUR/USD"} in fields
       assert {"54", "1"} in fields
-      assert {"9041", "74615493"} in fields
-      assert {"77", "C"} in fields
+      assert {"38", "1000"} in fields
+    end
+  end
+
+  describe "resilience" do
+    test "answers callers while dialling a host that never responds", ctx do
+      opts =
+        Keyword.merge(ctx.opts,
+          connection_id: "unreachable_#{System.unique_integer([:positive])}",
+          host: "203.0.113.1",
+          port: 9,
+          connect_timeout: 30_000
+        )
+
+      sup = start_supervised!({SessionSupervisor, opts}, restart: :temporary)
+      assert is_pid(sup)
+
+      [{client, _}] = Registry.lookup(FixAlchemy.Registry, {opts[:connection_id], :trading})
+
+      assert {_connection_id, :trading} = Client.session_key(client)
+      assert is_map(Client.get_capabilities(client))
+    end
+
+    test "answers the moment it is registered, without waiting for the dictionary", ctx do
+      connection_id = "warm_#{System.unique_integer([:positive])}"
+      opts = Keyword.merge(ctx.opts, connection_id: connection_id)
+
+      start_supervised!({SessionSupervisor, opts}, restart: :temporary)
+
+      [{client, _}] = Registry.lookup(FixAlchemy.Registry, {connection_id, :trading})
+
+      assert {^connection_id, :trading} = GenServer.call(client, :session_key, 200)
+    end
+
+    test "a session dialling an unreachable host can still be stopped", ctx do
+      connection_id = "stoppable_#{System.unique_integer([:positive])}"
+
+      opts =
+        Keyword.merge(ctx.opts,
+          connection_id: connection_id,
+          host: "203.0.113.1",
+          port: 9,
+          connect_timeout: 30_000
+        )
+
+      start_supervised!({SessionSupervisor, opts}, restart: :temporary)
+
+      assert :ok = SessionSupervisor.stop(connection_id, :trading)
+
+      assert Enum.any?(1..40, fn _ ->
+               if Registry.lookup(FixAlchemy.Registry, {connection_id, :trading}) == [] do
+                 true
+               else
+                 Process.sleep(25) && false
+               end
+             end)
     end
 
     test "a malformed message segment is absorbed without harming the session", ctx do
       start_session(ctx.opts)
       complete_logon(ctx.server)
       client = client_pid(ctx.connection_id)
+      subscribe(client, "8")
 
       poison = FakeFixServer.build("8", [{"55", "EUR/USD"}]) |> insert_poison_field()
       FakeFixServer.send_raw(ctx.server, poison)
 
-      Process.sleep(200)
+      Process.sleep(100)
       assert Process.alive?(client)
-      assert Client.get_account(client) == "ACC1"
-      assert Client.get_positions(client) == %{}
+
+      FakeFixServer.send_raw(
+        ctx.server,
+        FakeFixServer.build("8", [{"55", "EUR/USD"}, {"39", "0"}])
+      )
+
+      assert_receive {:fix, "8", _raw, _meta}, 2000
     end
 
-    test "a crashed handler process restarts without killing the session", ctx do
+    test "a message that crashes one subscriber leaves the session and others intact", ctx do
       start_session(ctx.opts)
       complete_logon(ctx.server)
       client = client_pid(ctx.connection_id)
 
-      [{portfolio, _}] =
-        Registry.lookup(FixAlchemy.Registry, {ctx.connection_id, :trading, :portfolio})
+      test_pid = self()
 
-      Process.exit(portfolio, :kill)
+      crasher =
+        spawn(fn ->
+          Client.subscribe(client, self(), "W")
+          send(test_pid, :ready)
 
-      eventually(fn ->
-        try do
-          Process.alive?(client) and Client.get_positions(client) == %{}
-        catch
-          :exit, _restarting -> false
-        end
-      end)
-    end
-  end
-
-  describe "connection options" do
-    test "ignores backend config keys that belong to other concerns", ctx do
-      opts =
-        Keyword.merge(ctx.opts,
-          historical_source: "fxcm_fxlite",
-          fxlite_connection: "Real",
-          fxlite_url: "https://www.fxcorporate.com",
-          fxlite_username: "someone",
-          fxlite_password: "secret",
-          historical_module: "",
-          base_currency: "USD"
-        )
-
-      start_session(opts)
-      logon = await_message(&(Parser.extract_msg_type(&1) == "A"))
-
-      assert Parser.extract_msg_type(logon) == "A"
-    end
-  end
-
-  describe "account discovery" do
-    test "waits for the collateral report before requesting positions", ctx do
-      opts = Keyword.delete(ctx.opts, :account)
-      start_session(opts)
-
-      await_message(&(Parser.extract_msg_type(&1) == "A"))
-      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("A", [{"98", "0"}, {"108", "1"}]))
-      await_message(&(Parser.extract_msg_type(&1) == "BB"))
-
-      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("BG", []))
-      refute_message(&(Parser.extract_msg_type(&1) == "AN"), 300)
-
-      FakeFixServer.send_raw(
-        ctx.server,
-        FakeFixServer.build("BA", [{"1", "REAL_ACC"}, {"922", "5000"}])
-      )
-
-      position_request = await_message(&(Parser.extract_msg_type(&1) == "AN"))
-
-      assert String.contains?(position_request, "1=REAL_ACC")
-    end
-
-    test "requests positions immediately when the account is configured", ctx do
-      start_session(ctx.opts)
-      complete_logon(ctx.server)
-
-      position_request = await_message(&(Parser.extract_msg_type(&1) == "AN"))
-
-      assert String.contains?(position_request, "1=ACC1")
-    end
-
-    test "a market data session never requests positions or orders", ctx do
-      opts = Keyword.merge(ctx.opts, session_type: :md)
-      start_session(opts)
-      complete_logon(ctx.server)
-
-      FakeFixServer.send_raw(
-        ctx.server,
-        FakeFixServer.build("BA", [{"1", "REAL_ACC"}, {"922", "5000"}]) <>
-          FakeFixServer.build("BG", [])
-      )
-
-      refute_message(&(Parser.extract_msg_type(&1) in ["AN", "AF"]), 500)
-    end
-  end
-
-  describe "session-level rejects" do
-    test "a required-tag-missing reject does not blacklist the message type", ctx do
-      start_session(ctx.opts)
-      complete_logon(ctx.server)
-      client = client_pid(ctx.connection_id)
-      await_message(&(Parser.extract_msg_type(&1) == "AN"))
-
-      FakeFixServer.send_raw(
-        ctx.server,
-        FakeFixServer.build("3", [
-          {"372", "AN"},
-          {"373", "1"},
-          {"45", "4"},
-          {"58", "Required tag missing"}
-        ])
-      )
-
-      Process.sleep(100)
-      Client.request_positions(client)
-
-      assert await_message(&(Parser.extract_msg_type(&1) == "AN"))
-    end
-
-    test "an unsupported-message-type reject does blacklist the type", ctx do
-      start_session(ctx.opts)
-      complete_logon(ctx.server)
-      client = client_pid(ctx.connection_id)
-      await_message(&(Parser.extract_msg_type(&1) == "AN"))
-
-      FakeFixServer.send_raw(
-        ctx.server,
-        FakeFixServer.build("3", [{"372", "AN"}, {"373", "11"}, {"58", "Unsupported"}])
-      )
-
-      Process.sleep(100)
-      Client.request_positions(client)
-
-      refute_message(&(Parser.extract_msg_type(&1) == "AN"), 500)
-    end
-  end
-
-  describe "historical candles" do
-    test "collects candle snapshots until the burst goes quiet", ctx do
-      start_session(ctx.opts)
-      complete_logon(ctx.server)
-      client = client_pid(ctx.connection_id)
-
-      task =
-        Task.async(fn ->
-          Client.request_historical_candles(client, "EUR/USD",
-            interval: 1,
-            from: ~U[2026-07-22 10:00:00Z],
-            to: ~U[2026-07-22 12:00:00Z]
-          )
+          receive do
+            {:fix, "W", _raw, _meta} -> exit(:boom)
+          end
         end)
 
-      request = await_message(&(Parser.extract_msg_type(&1) == "V"))
+      assert_receive :ready, 1000
+      _synced = Client.session_key(client)
+      subscribe(client, "W")
 
-      assert String.contains?(request, "263=0")
-      assert String.contains?(request, "9011=1")
-      assert String.contains?(request, "9012=20260722")
-      assert String.contains?(request, "9015=12:00:00")
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("W", [{"55", "EUR/USD"}]))
 
-      {"262", request_id} = List.keyfind(Parser.split_fields(request), "262", 0)
-
-      FakeFixServer.send_raw(
-        ctx.server,
-        candle_snapshot(request_id, "20260722", "10:00:00", ~w(1.0 1.2 0.9 1.1))
-      )
-
-      FakeFixServer.send_raw(
-        ctx.server,
-        candle_snapshot(request_id, "20260722", "10:01:00", ~w(1.1 1.3 1.0 1.2))
-      )
-
-      assert {:ok, [first, second]} = Task.await(task, 10_000)
-      assert %{open: 1.0, high: 1.2, low: 0.9, close: 1.1} = first
-      assert %{open: 1.1, close: 1.2} = second
-      assert second.time - first.time == 60
-    end
-
-    test "a market data request reject fails the historical request", ctx do
-      start_session(ctx.opts)
-      complete_logon(ctx.server)
-      client = client_pid(ctx.connection_id)
-
-      task =
-        Task.async(fn ->
-          Client.request_historical_candles(client, "EUR/USD",
-            interval: 1,
-            from: ~U[2026-07-22 10:00:00Z],
-            to: ~U[2026-07-22 12:00:00Z]
-          )
-        end)
-
-      request = await_message(&(Parser.extract_msg_type(&1) == "V"))
-      {"262", request_id} = List.keyfind(Parser.split_fields(request), "262", 0)
-
-      FakeFixServer.send_raw(
-        ctx.server,
-        FakeFixServer.build("Y", [{"262", request_id}, {"58", "HISTORY UNAVAILABLE"}])
-      )
-
-      assert {:error, {:rejected, "HISTORY UNAVAILABLE"}} = Task.await(task, 5_000)
+      assert_receive {:fix, "W", _raw, _meta}, 2000
+      _dead = Process.alive?(crasher)
+      assert Process.alive?(client)
     end
   end
 
@@ -479,6 +463,29 @@ defmodule FixAlchemy.ClientSessionTest do
         end)
 
       assert String.contains?(reply, "112=TLS_PING")
+    end
+  end
+
+  describe "checksum validation" do
+    test "when opted in, drops messages with invalid checksums", ctx do
+      opts = Keyword.put(ctx.opts, :validate_checksum, true)
+      start_session(opts)
+      complete_logon(ctx.server)
+
+      FakeFixServer.send_raw(
+        ctx.server,
+        FakeFixServer.build_with_checksum("1", [{"112", "BAD"}], "999")
+      )
+
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("1", [{"112", "GOOD"}]))
+
+      reply =
+        await_message(fn message ->
+          Parser.extract_msg_type(message) == "0" and String.contains?(message, "112=")
+        end)
+
+      assert String.contains?(reply, "112=GOOD")
+      refute String.contains?(reply, "112=BAD")
     end
   end
 
@@ -523,32 +530,23 @@ defmodule FixAlchemy.ClientSessionTest do
       await_message(&(Parser.extract_msg_type(&1) == "A"))
       logon_with_seq(ctx.server, 1)
       client = client_pid(ctx.connection_id)
+      subscribe(client, "X")
 
-      quote_at = fn seq, symbol, bid ->
-        FakeFixServer.build("X", [
-          {"34", "#{seq}"},
-          {"268", "1"},
-          {"279", "1"},
-          {"269", "0"},
-          {"55", symbol},
-          {"270", bid}
-        ])
-      end
-
-      FakeFixServer.send_raw(ctx.server, quote_at.(4, "GBP/USD", "1.2500"))
+      FakeFixServer.send_raw(ctx.server, seq_quote(4, "GBP/USD", "1.2500"))
       await_message(&(Parser.extract_msg_type(&1) == "2"))
 
-      Process.sleep(200)
-      assert Client.get_instrument(client, "GBP/USD") == nil
+      refute_receive {:fix, "X", _raw, _}, 200
 
-      FakeFixServer.send_raw(ctx.server, quote_at.(2, "EUR/USD", "1.0800"))
-      FakeFixServer.send_raw(ctx.server, quote_at.(3, "USD/JPY", "150.00"))
+      FakeFixServer.send_raw(ctx.server, seq_quote(2, "EUR/USD", "1.0800"))
+      FakeFixServer.send_raw(ctx.server, seq_quote(3, "USD/JPY", "150.00"))
 
-      eventually(fn ->
-        match?(%{bid: "1.2500"}, Client.get_instrument(client, "GBP/USD"))
-      end)
+      assert_receive {:fix, "X", first, _}, 2000
+      assert_receive {:fix, "X", second, _}, 2000
+      assert_receive {:fix, "X", third, _}, 2000
 
-      assert %{bid: "1.0800"} = Client.get_instrument(client, "EUR/USD")
+      assert String.contains?(first, "55=EUR/USD")
+      assert String.contains?(second, "55=USD/JPY")
+      assert String.contains?(third, "55=GBP/USD")
     end
 
     test "an inbound SequenceReset closes the gap without a resend", ctx do
@@ -556,6 +554,7 @@ defmodule FixAlchemy.ClientSessionTest do
       await_message(&(Parser.extract_msg_type(&1) == "A"))
       logon_with_seq(ctx.server, 1)
       client = client_pid(ctx.connection_id)
+      subscribe(client, "X")
 
       FakeFixServer.send_raw(
         ctx.server,
@@ -569,21 +568,10 @@ defmodule FixAlchemy.ClientSessionTest do
         FakeFixServer.build("4", [{"34", "2"}, {"123", "Y"}, {"36", "9"}])
       )
 
-      FakeFixServer.send_raw(
-        ctx.server,
-        FakeFixServer.build("X", [
-          {"34", "10"},
-          {"268", "1"},
-          {"279", "1"},
-          {"269", "0"},
-          {"55", "EUR/USD"},
-          {"270", "1.0900"}
-        ])
-      )
+      FakeFixServer.send_raw(ctx.server, seq_quote(10, "EUR/USD", "1.0900"))
 
-      eventually(fn ->
-        match?(%{bid: "1.0900"}, Client.get_instrument(client, "EUR/USD"))
-      end)
+      assert_receive {:fix, "X", raw, _}, 2000
+      assert String.contains?(raw, "270=1.0900")
     end
 
     test "answers a ResendRequest by gap-filling admin messages", ctx do
@@ -651,57 +639,25 @@ defmodule FixAlchemy.ClientSessionTest do
       start_session(ctx.opts)
       complete_logon(ctx.server)
       client = client_pid(ctx.connection_id)
+      subscribe(client, "X")
 
-      FakeFixServer.send_raw(
-        ctx.server,
-        FakeFixServer.build("X", [
-          {"34", "9999"},
-          {"268", "1"},
-          {"279", "1"},
-          {"269", "0"},
-          {"55", "EUR/USD"},
-          {"270", "1.0800"}
-        ])
-      )
+      FakeFixServer.send_raw(ctx.server, seq_quote(9999, "EUR/USD", "1.0800"))
 
-      eventually(fn ->
-        match?(%{bid: "1.0800"}, Client.get_instrument(client, "EUR/USD"))
-      end)
-
+      assert_receive {:fix, "X", raw, _}, 2000
+      assert String.contains?(raw, "270=1.0800")
       refute_message(&(Parser.extract_msg_type(&1) == "2"), 300)
     end
   end
 
-  describe "checksum validation" do
-    test "when opted in, drops messages with invalid checksums", ctx do
-      opts = Keyword.put(ctx.opts, :validate_checksum, true)
-      start_session(opts)
-      complete_logon(ctx.server)
-
-      FakeFixServer.send_raw(
-        ctx.server,
-        FakeFixServer.build_with_checksum("1", [{"112", "BAD"}], "999")
-      )
-
-      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("1", [{"112", "GOOD"}]))
-
-      reply =
-        await_message(fn message ->
-          Parser.extract_msg_type(message) == "0" and String.contains?(message, "112=")
-        end)
-
-      assert String.contains?(reply, "112=GOOD")
-      refute String.contains?(reply, "112=BAD")
-    end
-  end
-
-  defp candle_snapshot(request_id, date, time, [open, high, low, close]) do
-    entries =
-      Enum.flat_map([open, high, low, close], fn px ->
-        [{"269", "0"}, {"270", px}, {"272", date}, {"273", time}]
-      end)
-
-    FakeFixServer.build("W", [{"262", request_id}, {"55", "EUR/USD"}, {"268", "4"} | entries])
+  defp seq_quote(seq, symbol, bid) do
+    FakeFixServer.build("X", [
+      {"34", "#{seq}"},
+      {"268", "1"},
+      {"279", "1"},
+      {"269", "0"},
+      {"55", symbol},
+      {"270", bid}
+    ])
   end
 
   defp insert_poison_field(message) do

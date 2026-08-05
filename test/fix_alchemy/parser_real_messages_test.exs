@@ -2,7 +2,7 @@ defmodule FixAlchemy.ParserRealMessagesTest do
   use ExUnit.Case
   alias FixAlchemy.Parser
 
-  @spec_file Path.join([__DIR__, "..", "..", "priv", "specs", "FIX44.xml"])
+  @spec_file Path.join([__DIR__, "..", "..", "examples", "specs", "FIX44.xml"])
 
   setup do
     {spec_name, _modules} = Parser.init(spec_file: @spec_file)

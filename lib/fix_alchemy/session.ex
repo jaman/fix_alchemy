@@ -1,44 +1,110 @@
 defmodule FixAlchemy.Session do
   @moduledoc """
-  The session reaction contract.
+  Base for a per-session handshake subscriber.
 
-  The engine handles the universal FIX session protocol itself — heartbeats,
-  TestRequest, logout, reject, resend/sequence-reset. Everything else (the
-  post-logon handshake, market-data and trading messages) is decided by a
-  **reaction**: a plain function
+  `use FixAlchemy.Session` gives a GenServer that subscribes to the session's
+  client for the message types it cares about and dispatches each to
+  `c:handle_fix/4`. The defaults implement a plain FIX session: it subscribes to
+  logon (`A`) and marks the session ready the moment logon is accepted.
 
-      (trigger, raw_message, context) :: [command]
+  A broker adapter overrides the callbacks with `@impl FixAlchemy.Session` to add
+  its own login flow — credentials, account discovery, entitlements — while
+  reusing everything else:
 
-  `trigger` is `:logon` (the counterparty accepted our logon) or the inbound
-  message's MsgType string. The reaction returns a list of `command` data that
-  the engine interprets; it never touches engine internals. A broker adapter
-  supplies its reaction as a function value via the `:react` option — no
-  behaviour to implement, no module to inject, just a function.
+      defmodule MyBroker.Session do
+        use FixAlchemy.Session
 
-  ## Commands
+        @impl FixAlchemy.Session
+        def message_types, do: ["A", "BF", "BA"]
 
-    * `{:send, msg_type, fields}` — send a FIX message with these body fields
-    * `:logged_in` — the session is now usable (updates status, flushes any
-      queued market-data subscriptions)
-    * `{:account, account}` — record the account id discovered from the wire
+        @impl FixAlchemy.Session
+        def handle_fix("A", _raw, meta, state) do
+          FixAlchemy.Client.send_custom_message(meta.client, {"BE", credentials(state)})
+          state
+        end
 
-  ## Default
-
-  `standard/3` is the default reaction: a plain FIX session that sends nothing
-  extra and is usable the moment logon is accepted.
+        def handle_fix(type, raw, meta, state), do: super(type, raw, meta, state)
+      end
   """
 
-  @type trigger :: :logon | binary()
+  alias FixAlchemy.Client
 
-  @type command ::
-          {:send, msg_type :: binary(), fields :: keyword()}
-          | :logged_in
-          | {:account, binary()}
+  @doc "Message types this session subscribes to (default `[\"A\"]`)."
+  @callback message_types() :: [binary()]
 
-  @doc """
-  Default reaction — a plain FIX session with no broker-specific handshake.
-  """
-  @spec standard(trigger(), binary(), map()) :: [command()]
-  def standard(:logon, _raw, _ctx), do: [:logged_in]
-  def standard(_trigger, _raw, _ctx), do: []
+  @doc "Build the session's state from its start options."
+  @callback init_session(opts :: keyword()) :: term()
+
+  @doc "Handle a dispatched message, returning the new state."
+  @callback handle_fix(type :: binary(), raw :: binary(), meta :: map(), state :: term()) ::
+              term()
+
+  @doc "Subscribe `pid` to `types` on the session's client for `{connection_id, session_name}`."
+  @spec subscribe_types(binary(), FixAlchemy.SessionConfig.name(), pid(), [binary()]) :: :ok
+  def subscribe_types(connection_id, session_name, pid, types) do
+    case Registry.lookup(FixAlchemy.Registry, {connection_id, session_name}) do
+      [{client, _}] ->
+        Enum.each(types, &Client.subscribe(client, pid, &1))
+
+      [] ->
+        require Logger
+
+        Logger.warning(
+          "No client for #{connection_id}/#{session_name}; #{inspect(types)} not subscribed"
+        )
+
+        :ok
+    end
+  end
+
+  defmacro __using__(_opts) do
+    quote do
+      use GenServer
+      @behaviour FixAlchemy.Session
+
+      @spec start_link(keyword()) :: GenServer.on_start()
+      def start_link(opts) do
+        connection_id = Keyword.fetch!(opts, :connection_id)
+        session_name = Keyword.get(opts, :session_name, :trading)
+        name = {:via, Registry, {FixAlchemy.Registry, {connection_id, session_name, :handshake}}}
+        GenServer.start_link(__MODULE__, opts, name: name)
+      end
+
+      @impl GenServer
+      def init(opts) do
+        connection_id = Keyword.fetch!(opts, :connection_id)
+        session_name = Keyword.get(opts, :session_name, :trading)
+        FixAlchemy.Session.subscribe_types(connection_id, session_name, self(), message_types())
+        {:ok, init_session(opts)}
+      end
+
+      @impl GenServer
+      def handle_info({:fix, type, raw, meta}, state) do
+        {:noreply, handle_fix(type, raw, meta, state)}
+      end
+
+      def handle_info(_info, state), do: {:noreply, state}
+
+      @impl FixAlchemy.Session
+      def message_types, do: ["A"]
+
+      @impl FixAlchemy.Session
+      def init_session(opts) do
+        %{
+          connection_id: Keyword.fetch!(opts, :connection_id),
+          session_name: Keyword.get(opts, :session_name, :trading)
+        }
+      end
+
+      @impl FixAlchemy.Session
+      def handle_fix("A", _raw, meta, state) do
+        FixAlchemy.Client.ready(meta.client)
+        state
+      end
+
+      def handle_fix(_type, _raw, _meta, state), do: state
+
+      defoverridable FixAlchemy.Session
+    end
+  end
 end

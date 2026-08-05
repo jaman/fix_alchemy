@@ -2,13 +2,13 @@ defmodule FixAlchemy.MixProject do
   use Mix.Project
 
   @version "0.1.0"
-  @source_url "https://github.com/yourusername/fix_alchemy"
+  @source_url "https://github.com/jaman/fix_alchemy"
 
   def project do
     [
       app: :fix_alchemy,
       version: @version,
-      elixir: "~> 1.19",
+      elixir: "~> 1.14",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -16,7 +16,8 @@ defmodule FixAlchemy.MixProject do
       package: package(),
       docs: docs(),
       name: "FIXAlchemy",
-      source_url: @source_url
+      source_url: @source_url, 
+      plumb: [readme: :exact]
     ]
   end
 
@@ -32,23 +33,23 @@ defmodule FixAlchemy.MixProject do
 
   defp deps do
     [
-      {:duckdbex, "~> 0.3", optional: true},
-      {:fxlite_alchemy, path: "../fxlite_alchemy", optional: true},
-      {:ex_doc, "~> 0.34", only: :dev, runtime: false}
+      {:ex_doc, "~> 0.34", only: :dev, runtime: false},
+      {:plumb, "~> 0.2", only: :dev, runtime: false}
     ]
   end
 
   defp description do
     """
-    High-performance FIX protocol engine for Elixir.
-    ETS-based parser with GenServer client for trading platform integration.
+    A FIX protocol engine for Elixir. Generates a message dictionary from your
+    venue's FIX XML, frames the byte stream, runs the session protocol, and
+    routes messages to your processes by type.
     """
   end
 
   defp package do
     [
       name: "fix_alchemy",
-      files: ~w(lib .formatter.exs mix.exs README.md LICENSE),
+      files: ~w(lib .formatter.exs mix.exs README.md CHANGELOG.md LICENSE),
       licenses: ["MIT"],
       links: %{
         "GitHub" => @source_url
@@ -58,8 +59,8 @@ defmodule FixAlchemy.MixProject do
 
   defp docs do
     [
-      main: "FixAlchemy",
-      extras: ["README.md"]
+      main: "readme",
+      extras: ["README.md", "CHANGELOG.md"]
     ]
   end
 end

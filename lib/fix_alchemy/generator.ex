@@ -6,14 +6,20 @@ defmodule FixAlchemy.Generator do
   mappings, message parsers with repeating group support, and data-field
   metadata.
 
+  A session whose message set is split across two dictionaries — a FIXT
+  transport dictionary for the session layer and an application dictionary
+  for the business layer — is generated from the pair as one module set,
+  merged with `FixAlchemy.SpecParser.merge/2`.
+
   Generated sources are build artifacts, written to a per-user cache
   directory (override with `config :fix_alchemy, :generated_dir`) and
   compiled at runtime — never into an application's `lib/`, so no mix
-  project ever takes ownership of them. The cache key includes the spec
-  file's mtime and a hash of the generator's own code, so both spec edits
-  and generator changes regenerate automatically. Modules already loaded
-  in the VM are reused only when their compiled md5 matches the cache,
-  which recompiles over any stale copy a host application may have loaded.
+  project ever takes ownership of them. The cache key includes the mtime of
+  every dictionary in the set and a hash of the generator's own code, so both
+  dictionary edits and generator changes regenerate automatically. Modules
+  already loaded in the VM are reused only when their compiled md5 matches
+  the cache, which recompiles over any stale copy a host application may
+  have loaded.
 
   ## Usage
 
@@ -21,47 +27,73 @@ defmodule FixAlchemy.Generator do
 
       alias FixAlchemy.Generated.Fix44.Messages
       position_data = Messages.parse_position_report(keyword_list)
+
+      {:ok, modules} = FixAlchemy.Generator.generate({"FIXT1.1.xml", "FIX50SP2.xml"})
+
+      alias FixAlchemy.Generated.Fixt11Fix50Sp2.Messages
+      report = Messages.parse("8", fields)
   """
 
   require Logger
 
   @cache_file ".fix_generator_cache"
 
+  @type spec_source :: binary() | {binary(), binary()}
+
   @doc """
-  Generate Elixir modules from a FIX spec XML file.
+  Generate Elixir modules from one FIX dictionary, or from a dictionary pair.
 
-  Checks cache first. Only regenerates if XML has been modified.
+  A `{transport, application}` pair is merged before generation, the transport
+  dictionary defining the session layer and the application dictionary the
+  business layer. The generated modules are named after every dictionary in
+  the set, so a `FIXT1.1.xml` and `FIX50SP2.xml` session and a `FIX44.xml`
+  session never share modules.
 
-  ## Parameters
-    * `spec_file` - Path to FIX spec XML file
+  Generation is cached per dictionary set; editing any dictionary in the set
+  regenerates it.
+
+  Concurrent calls for the same dictionary set are serialized: one generates and
+  the rest reuse the result.
 
   ## Returns
     * `{:ok, [module_names]}` - List of generated module atoms
     * `{:error, reason}` - Generation failed
   """
-  def generate(spec_file) do
-    abs_path = Path.expand(spec_file)
-
-    unless File.exists?(abs_path) do
-      raise "FIX spec file not found: #{abs_path}"
-    end
-
-    cache_key = {abs_path, File.stat!(abs_path).mtime, generator_hash()}
+  @spec generate(spec_source()) :: {:ok, [module()]} | {:error, term()}
+  def generate(source) do
+    paths = source |> sources() |> Enum.map(&existing_path!/1)
+    cache_key = {Enum.map(paths, &{&1, File.stat!(&1).mtime}), generator_hash()}
 
     case check_cache(cache_key) do
-      {:cached, modules} ->
-        {:ok, modules}
-
-      {:compile, entry} ->
-        Enum.each(entry.files, &Code.compile_file/1)
-        refreshed = %{entry | md5s: Enum.map(entry.modules, & &1.module_info(:md5))}
-        update_cache(cache_key, refreshed)
-        {:ok, entry.modules}
-
-      :generate ->
-        do_generate(abs_path, cache_key)
+      {:cached, modules} -> {:ok, modules}
+      {:load, entry} -> exclusively(paths, fn -> load_cached(entry) end)
+      {:compile, entry} -> exclusively(paths, fn -> compile_cached(entry, cache_key) end)
+      :generate -> exclusively(paths, fn -> generate_unless_cached(paths, cache_key) end)
     end
   end
+
+  defp generate_unless_cached(paths, cache_key) do
+    case check_cache(cache_key) do
+      {:cached, modules} -> {:ok, modules}
+      {:load, entry} -> load_cached(entry)
+      {:compile, entry} -> compile_cached(entry, cache_key)
+      :generate -> do_generate(paths, cache_key)
+    end
+  end
+
+  defp exclusively(paths, fun) do
+    :global.trans({{__MODULE__, name_for(paths)}, self()}, fun)
+  end
+
+  @doc """
+  Name the module set and cache directory a dictionary set generates.
+
+  Names are derived from the dictionary file names, joined for a pair, so
+  `{"FIXT1.1.xml", "FIX50SP2.xml"}` is `"fixt1_1_fix50_sp2"` and its modules
+  live under `FixAlchemy.Generated.Fixt11Fix50Sp2`.
+  """
+  @spec spec_name(spec_source()) :: binary()
+  def spec_name(source), do: source |> sources() |> name_for()
 
   @doc """
   Directory holding generated sources.
@@ -83,6 +115,59 @@ defmodule FixAlchemy.Generator do
     end
   end
 
+  defp sources(spec_file) when is_binary(spec_file), do: [spec_file]
+
+  defp sources({transport, application}) when is_binary(transport) and is_binary(application),
+    do: [transport, application]
+
+  defp name_for(paths), do: Enum.map_join(paths, "_", &dictionary_name/1)
+
+  defp dictionary_name(path) do
+    path |> Path.basename(".xml") |> String.replace(".", "_") |> Macro.underscore()
+  end
+
+  defp existing_path!(path) do
+    abs_path = Path.expand(path)
+
+    if File.exists?(abs_path) do
+      abs_path
+    else
+      raise "FIX spec file not found: #{abs_path}"
+    end
+  end
+
+  defp compile_cached(entry, cache_key) do
+    compiled = Enum.flat_map(entry.files, &Code.compile_file/1)
+    if entry[:beam_dir], do: store_beams(compiled, entry.beam_dir)
+
+    refreshed = %{entry | md5s: Enum.map(entry.modules, & &1.module_info(:md5))}
+    update_cache(cache_key, refreshed)
+    {:ok, entry.modules}
+  end
+
+  defp load_cached(entry) do
+    Enum.each(entry.modules, fn module ->
+      path = beam_path(entry.beam_dir, module)
+      {:module, ^module} = :code.load_binary(module, to_charlist(path), File.read!(path))
+    end)
+
+    {:ok, entry.modules}
+  end
+
+  defp store_beams(compiled, dir) do
+    Enum.each(compiled, fn {module, binary} ->
+      File.write!(beam_path(dir, module), binary)
+    end)
+  end
+
+  defp beam_path(dir, module), do: Path.join(dir, "#{module}.beam")
+
+  defp beams_available?(%{beam_dir: dir, modules: modules}) when is_binary(dir) do
+    Enum.all?(modules, &File.exists?(beam_path(dir, &1)))
+  end
+
+  defp beams_available?(_entry), do: false
+
   defp generator_hash do
     :erlang.md5([
       __MODULE__.module_info(:md5),
@@ -96,10 +181,10 @@ defmodule FixAlchemy.Generator do
     with {:ok, content} <- File.read(cache_path()),
          %{^cache_key => entry} <- decode_cache(content),
          true <- Enum.all?(entry.files, &File.exists?/1) do
-      if modules_current?(entry) do
-        {:cached, entry.modules}
-      else
-        {:compile, entry}
+      cond do
+        modules_current?(entry) -> {:cached, entry.modules}
+        beams_available?(entry) -> {:load, entry}
+        true -> {:compile, entry}
       end
     else
       _stale_or_missing -> :generate
@@ -120,13 +205,9 @@ defmodule FixAlchemy.Generator do
     end)
   end
 
-  defp do_generate(spec_file, cache_key) do
-    {:ok, spec_data} = FixAlchemy.SpecParser.parse_spec_file(spec_file)
-
-    spec_name =
-      spec_file
-      |> Path.basename(".xml")
-      |> Macro.underscore()
+  defp do_generate(paths, cache_key) do
+    spec_data = paths |> Enum.map(&parse_dictionary!/1) |> merge_dictionaries()
+    spec_name = name_for(paths)
 
     module_prefix = Module.concat([FixAlchemy.Generated, Macro.camelize(spec_name)])
 
@@ -151,15 +232,19 @@ defmodule FixAlchemy.Generator do
     File.write!(messages_file, messages_source)
 
     [{^fields_module, _}, {^groups_module, _}, {^messages_module, _}] =
+      compiled =
       Code.compile_file(fields_file) ++
         Code.compile_file(groups_file) ++
         Code.compile_file(messages_file)
+
+    store_beams(compiled, spec_dir)
 
     modules = [fields_module, groups_module, messages_module]
 
     entry = %{
       modules: modules,
       files: [fields_file, groups_file, messages_file],
+      beam_dir: spec_dir,
       md5s: Enum.map(modules, & &1.module_info(:md5))
     }
 
@@ -167,6 +252,18 @@ defmodule FixAlchemy.Generator do
 
     {:ok, modules}
   end
+
+  defp parse_dictionary!(path) do
+    case FixAlchemy.SpecParser.parse_spec_file(path) do
+      {:ok, spec_data} -> spec_data
+      {:error, reason} -> raise "FIX spec file could not be parsed: #{path} (#{inspect(reason)})"
+    end
+  end
+
+  defp merge_dictionaries([spec_data]), do: spec_data
+
+  defp merge_dictionaries([transport, application]),
+    do: FixAlchemy.SpecParser.merge(transport, application)
 
   defp update_cache(cache_key, entry) do
     cache_data =
@@ -436,9 +533,91 @@ defmodule FixAlchemy.Generator do
     #{has_data_fields_clauses}
       def has_data_fields?(_msg_type), do: false
 
+    #{required_fields_clauses(message_data, spec_data)}
+      def required_fields(_msg_type), do: []
+
+    #{valid_fields_table(message_data, spec_data)}
+
     #{message_parsers}
     end
     """
+  end
+
+  defp required_fields_clauses(message_data, spec_data) do
+    name_to_tag = Map.new(spec_data.fields, fn {tag, %{name: name}} -> {name, to_string(tag)} end)
+
+    message_data
+    |> Enum.map(fn {code, _name, structure} ->
+      tags = required_field_tags(structure, spec_data, name_to_tag)
+      "  def required_fields(\"#{code}\"), do: #{inspect(tags)}"
+    end)
+    |> Enum.join("\n")
+  end
+
+  defp valid_fields_table(message_data, spec_data) do
+    name_to_tag = Map.new(spec_data.fields, fn {tag, %{name: name}} -> {name, to_string(tag)} end)
+    header_tags = header_field_tags(spec_data, name_to_tag)
+
+    entries =
+      message_data
+      |> Enum.map(fn {code, _name, structure} ->
+        tags = Enum.uniq(header_tags ++ valid_field_tags(structure, spec_data, name_to_tag))
+        "    \"#{code}\" => MapSet.new(#{inspect(tags, limit: :infinity)})"
+      end)
+      |> Enum.join(",\n")
+
+    """
+      @valid_fields %{
+    #{entries}
+      }
+
+      def valid_fields(msg_type), do: Map.get(@valid_fields, msg_type)
+    """
+  end
+
+  defp header_field_tags(spec_data, name_to_tag) do
+    [Map.get(spec_data, :header, []), Map.get(spec_data, :trailer, [])]
+    |> Enum.flat_map(&valid_field_tags(&1, spec_data, name_to_tag))
+  end
+
+  defp valid_field_tags(structure, spec_data, name_to_tag) do
+    structure
+    |> Enum.flat_map(fn
+      {:field, name, _required} ->
+        List.wrap(Map.get(name_to_tag, name))
+
+      {:component, name, _required} ->
+        case Map.get(spec_data.components, name) do
+          nil -> []
+          comp_structure -> valid_field_tags(comp_structure, spec_data, name_to_tag)
+        end
+
+      {:group, name, _required, group_structure} ->
+        List.wrap(Map.get(name_to_tag, name)) ++
+          valid_field_tags(group_structure, spec_data, name_to_tag)
+    end)
+    |> Enum.uniq()
+  end
+
+  defp required_field_tags(structure, spec_data, name_to_tag) do
+    structure
+    |> Enum.flat_map(fn
+      {:field, name, true} ->
+        case Map.get(name_to_tag, name) do
+          nil -> []
+          tag -> [tag]
+        end
+
+      {:component, name, true} ->
+        case Map.get(spec_data.components, name) do
+          nil -> []
+          comp_structure -> required_field_tags(comp_structure, spec_data, name_to_tag)
+        end
+
+      _optional_or_group ->
+        []
+    end)
+    |> Enum.uniq()
   end
 
   defp defined_clauses(message_data) do

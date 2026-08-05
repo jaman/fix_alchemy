@@ -1,412 +1,304 @@
 defmodule FixAlchemy.Portfolio do
   @moduledoc """
-  Per-session portfolio state handler.
+  Base for a per-session portfolio subscriber.
 
-  Owns positions, orders, collateral, and account discovery for one FIX
-  session. Execution and position reports are processed here, off the session
-  process.
+  `use FixAlchemy.Portfolio` gives a GenServer that owns positions, orders,
+  and account state for one FIX session. It subscribes to the session's
+  execution, position, and reject message types on the `FixAlchemy.Client`
+  dispatch bus and processes each off the socket loop, so trading state and the
+  TCP session survive independently of any single message's decoding.
+
+  The defaults implement plain-FIX portfolio tracking: working orders from
+  ExecutionReports, net-per-symbol positions from fills and PositionReports, and
+  an account summary derived from the configured/discovered account id.
+
+  A broker adapter overrides the callbacks with `@impl FixAlchemy.Portfolio` to
+  add proprietary identity (e.g. a position id tag), collateral handling, or
+  extra message types, while reusing the get/broadcast machinery:
+
+      defmodule MyBroker.Portfolio do
+        use FixAlchemy.Portfolio
+
+        @impl FixAlchemy.Portfolio
+        def subscribed_types, do: super() ++ ["BA"]
+
+        @impl FixAlchemy.Portfolio
+        def handle_message("BA", raw, meta, state), do: apply_collateral(raw, state)
+        def handle_message(type, raw, meta, state), do: super(type, raw, meta, state)
+      end
+
+  ## Adapter state
+
+  State the base does not model — a trade blotter, per-asset-class bookkeeping —
+  goes in the `:extra` map, read back with `get_extra/2,3`:
+
+      def handle_message("AE", raw, _meta, state) do
+        trade = raw |> FixAlchemy.Portfolio.decode(state) |> Map.delete(:raw)
+        update_in(state.extra, &Map.update(&1, :trades, [trade], fn ts -> [trade | ts] end))
+      end
+
+  `:extra` is deliberately outside the change-detection that broadcasts positions,
+  orders, and the account summary, so holding state there costs nothing per
+  message. An adapter that wants its own updates published calls
+  `FixAlchemy.Portfolio.broadcast/3`.
   """
 
-  use GenServer
   require Logger
 
   alias FixAlchemy.Parser
 
-  @compile {:no_warn_undefined, Phoenix.PubSub}
+  @doc "Message types this portfolio subscribes to (default execution/position/reject)."
+  @callback subscribed_types() :: [binary()]
+
+  @doc "Handle a dispatched message, returning the new state."
+  @callback handle_message(type :: binary(), raw :: binary(), meta :: map(), state :: term()) ::
+              term()
+
+  @doc "Fold an ExecutionReport into the positions map."
+  @callback apply_execution_report(
+              positions :: map(),
+              msg :: map(),
+              order :: map(),
+              order_id :: binary() | nil,
+              state :: term()
+            ) :: map()
+
+  @doc "Fold a PositionReport into the positions map."
+  @callback apply_position_report(positions :: map(), raw_msg :: binary(), state :: term()) ::
+              map()
+
+  @doc "Build the backend-neutral account summary from current state."
+  @callback build_account_summary(state :: term()) :: map() | nil
+
+  @doc "Normalize the tracked orders map for broadcast."
+  @callback summarize_orders(orders :: map()) :: [map()]
 
   @closed_order_statuses ["2", "4", "7", "8", "C"]
 
-  defstruct [
-    :connection_id,
-    :session_type,
-    :spec_name,
-    :process_name,
-    :pubsub_module,
-    :account,
-    :collateral,
-    positions: %{},
-    orders: %{}
-  ]
+  @spec get_account(binary(), FixAlchemy.SessionConfig.name()) :: binary() | nil
+  def get_account(connection_id, session_name),
+    do: GenServer.call(via(connection_id, session_name), :get_account)
 
-  @type t :: %__MODULE__{}
+  @spec get_positions(binary(), FixAlchemy.SessionConfig.name()) :: map()
+  def get_positions(connection_id, session_name),
+    do: GenServer.call(via(connection_id, session_name), :get_positions)
 
-  @spec start_link(keyword()) :: GenServer.on_start()
-  def start_link(opts) do
-    connection_id = Keyword.fetch!(opts, :connection_id)
-    session_type = Keyword.get(opts, :session_type, :trading)
-    name = {:via, Registry, {FixAlchemy.Registry, registry_key(connection_id, session_type)}}
-    GenServer.start_link(__MODULE__, opts, name: name)
-  end
+  @spec get_positions_by_symbol(binary(), FixAlchemy.SessionConfig.name(), binary()) :: [map()]
+  def get_positions_by_symbol(connection_id, session_name, symbol),
+    do: GenServer.call(via(connection_id, session_name), {:get_positions_by_symbol, symbol})
 
-  @spec dispatch(binary(), atom(), binary(), binary()) :: :ok
-  def dispatch(connection_id, session_type, msg_type, raw_msg) do
-    case Registry.lookup(FixAlchemy.Registry, registry_key(connection_id, session_type)) do
-      [{pid, _}] ->
-        GenServer.cast(pid, {:fix_message, msg_type, raw_msg})
+  @spec get_position(binary(), FixAlchemy.SessionConfig.name(), binary()) :: map() | nil
+  def get_position(connection_id, session_name, position_id),
+    do: GenServer.call(via(connection_id, session_name), {:get_position, position_id})
 
-      [] ->
-        Logger.warning(
-          "Portfolio handler unavailable for #{connection_id}/#{session_type}, dropping #{msg_type}"
-        )
-    end
-  end
+  @spec get_orders(binary(), FixAlchemy.SessionConfig.name()) :: map()
+  def get_orders(connection_id, session_name),
+    do: GenServer.call(via(connection_id, session_name), :get_orders)
 
-  @spec get_positions(binary(), atom()) :: map()
-  def get_positions(connection_id, session_type) do
-    GenServer.call(via(connection_id, session_type), :get_positions)
-  end
+  @spec get_order(binary(), FixAlchemy.SessionConfig.name(), binary()) :: map() | nil
+  def get_order(connection_id, session_name, order_id),
+    do: GenServer.call(via(connection_id, session_name), {:get_order, order_id})
 
-  @spec get_positions_by_symbol(binary(), atom(), binary()) :: [map()]
-  def get_positions_by_symbol(connection_id, session_type, symbol) do
-    GenServer.call(via(connection_id, session_type), {:get_positions_by_symbol, symbol})
-  end
+  @spec get_collateral(binary(), FixAlchemy.SessionConfig.name()) :: map() | nil
+  def get_collateral(connection_id, session_name),
+    do: GenServer.call(via(connection_id, session_name), :get_collateral)
 
-  @spec get_position(binary(), atom(), binary()) :: map() | nil
-  def get_position(connection_id, session_type, position_id) do
-    GenServer.call(via(connection_id, session_type), {:get_position, position_id})
-  end
+  @spec get_account_summary(binary(), FixAlchemy.SessionConfig.name()) :: map() | nil
+  def get_account_summary(connection_id, session_name),
+    do: GenServer.call(via(connection_id, session_name), :get_account_summary)
 
-  @spec get_orders(binary(), atom()) :: map()
-  def get_orders(connection_id, session_type) do
-    GenServer.call(via(connection_id, session_type), :get_orders)
-  end
+  @doc """
+  Adapter-owned state the base does not model.
 
-  @spec get_order(binary(), atom(), binary()) :: map() | nil
-  def get_order(connection_id, session_type, order_id) do
-    GenServer.call(via(connection_id, session_type), {:get_order, order_id})
-  end
+  Returns the whole `:extra` map, or the value under `key` when given.
+  """
+  @spec get_extra(binary(), FixAlchemy.SessionConfig.name()) :: map()
+  def get_extra(connection_id, session_name),
+    do: GenServer.call(via(connection_id, session_name), :get_extra)
 
-  @spec get_collateral(binary(), atom()) :: map() | nil
-  def get_collateral(connection_id, session_type) do
-    GenServer.call(via(connection_id, session_type), :get_collateral)
-  end
+  @spec get_extra(binary(), FixAlchemy.SessionConfig.name(), term()) :: term()
+  def get_extra(connection_id, session_name, key),
+    do: GenServer.call(via(connection_id, session_name), {:get_extra, key})
 
-  @spec get_account_summary(binary(), atom()) :: map() | nil
-  def get_account_summary(connection_id, session_type) do
-    GenServer.call(via(connection_id, session_type), :get_account_summary)
-  end
+  @doc false
+  def registry_key(connection_id, session_name), do: {connection_id, session_name, :portfolio}
 
-  @impl true
-  def init(opts) do
-    {spec_name, _modules} = Parser.init(opts)
+  @doc false
+  def via(connection_id, session_name),
+    do: {:via, Registry, {FixAlchemy.Registry, registry_key(connection_id, session_name)}}
 
-    state = %__MODULE__{
-      connection_id: Keyword.fetch!(opts, :connection_id),
-      session_type: Keyword.get(opts, :session_type, :trading),
-      spec_name: spec_name,
-      process_name: Keyword.get(opts, :process_name, ""),
-      pubsub_module: Keyword.get(opts, :pubsub_module),
-      account: Keyword.get(opts, :account)
-    }
+  @doc "Decode a raw message into a field map using the session's dictionary."
+  @spec decode(binary(), term()) :: map()
+  def decode(raw_msg, state), do: Parser.process_message(raw_msg, state.spec_name)
 
-    {:ok, state}
-  end
+  @doc false
+  def update_orders(orders, nil, _order, _msg), do: orders
 
-  @impl true
-  def handle_cast({:fix_message, "8", raw_msg}, state) do
-    Logger.info("ExecutionReport raw: #{String.replace(raw_msg, <<1>>, "|")}",
-      source: state.process_name
-    )
-
-    msg = decode(raw_msg, state)
-    order = Map.delete(msg, :raw)
-    order_id = Map.get(msg, :cl_ord_id) || Map.get(msg, :order_id)
-
-    orders = update_orders(state.orders, order_id, order, msg)
-    positions = apply_execution_report(state.positions, msg, order, order_id, state)
-
-    broadcast_if_changed(state, positions)
-    broadcast_orders_if_changed(state, orders)
-    {:noreply, %{state | orders: orders, positions: positions}}
-  end
-
-  @impl true
-  def handle_cast({:fix_message, "9", raw_msg}, state) do
-    msg = decode(raw_msg, state)
-
-    Logger.warning(
-      "OrderCancelReject: order=#{Map.get(msg, :orig_cl_ord_id) || Map.get(msg, :cl_ord_id)}, " <>
-        "reason=#{Map.get(msg, :cxl_rej_reason)}, text='#{Map.get(msg, :text)}'",
-      source: state.process_name
-    )
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_cast({:fix_message, "AP", raw_msg}, state) do
-    positions = apply_position_report(state.positions, raw_msg, state)
-    broadcast_if_changed(state, positions)
-    {:noreply, %{state | positions: positions}}
-  end
-
-  @impl true
-  def handle_cast({:fix_message, "AO", raw_msg}, state) do
-    msg = decode(raw_msg, state)
-
-    Logger.debug(
-      "RequestForPositionsAck received: #{Map.get(msg, :tot_num_reports, "0")} positions, " <>
-        "text='#{Map.get(msg, :text)}'",
-      source: state.process_name
-    )
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_cast({:fix_message, "BA", raw_msg}, state) do
-    msg = decode(raw_msg, state)
-    account = Map.get(msg, :account)
-
-    Logger.info(
-      "CollateralReport raw: #{String.replace(raw_msg, <<1>>, "|")}",
-      source: state.process_name
-    )
-
-    {:noreply, %{state | account: account || state.account, collateral: Map.delete(msg, :raw)}}
-  end
-
-  @impl true
-  def handle_cast({:fix_message, "BG", raw_msg}, state) do
-    msg = decode(raw_msg, state)
-    {:noreply, %{state | collateral: Map.delete(msg, :raw)}}
-  end
-
-  @impl true
-  def handle_cast({:fix_message, "j", raw_msg}, state) do
-    msg = decode(raw_msg, state)
-
-    Logger.error(
-      "BusinessMessageReject: seq=#{Map.get(msg, :ref_seq_num)}, " <>
-        "type=#{Map.get(msg, :ref_msg_type)}, " <>
-        "reason=#{Map.get(msg, :business_reject_reason)}, text='#{Map.get(msg, :text)}'",
-      source: state.process_name
-    )
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_call(:get_positions, _from, state) do
-    {:reply, state.positions, state}
-  end
-
-  @impl true
-  def handle_call({:get_positions_by_symbol, symbol}, _from, state) do
-    positions =
-      state.positions
-      |> Enum.filter(fn {_id, position} -> position.symbol == symbol end)
-      |> Enum.map(fn {_id, position} -> position end)
-
-    {:reply, positions, state}
-  end
-
-  @impl true
-  def handle_call({:get_position, position_id}, _from, state) do
-    {:reply, Map.get(state.positions, position_id), state}
-  end
-
-  @impl true
-  def handle_call(:get_orders, _from, state) do
-    {:reply, state.orders, state}
-  end
-
-  @impl true
-  def handle_call({:get_order, order_id}, _from, state) do
-    order =
-      Map.get(state.orders, order_id) ||
-        Enum.find_value(state.orders, fn {_key, order} ->
-          if Map.get(order, :order_id) == order_id, do: order
-        end)
-
-    {:reply, order, state}
-  end
-
-  @impl true
-  def handle_call(:get_collateral, _from, state) do
-    {:reply, state.collateral, state}
-  end
-
-  @impl true
-  def handle_call(:get_account_summary, _from, state) do
-    {:reply, build_account_summary(state), state}
-  end
-
-  defp registry_key(connection_id, session_type),
-    do: {connection_id, session_type, :portfolio}
-
-  defp via(connection_id, session_type),
-    do: {:via, Registry, {FixAlchemy.Registry, registry_key(connection_id, session_type)}}
-
-  defp decode(raw_msg, state), do: Parser.process_message(raw_msg, state.spec_name)
-
-  defp update_orders(orders, nil, _order, _msg), do: orders
-
-  defp update_orders(orders, order_id, order, msg) do
+  def update_orders(orders, order_id, order, msg) do
     leaves_qty = Map.get(msg, :leaves_qty, "0")
     ord_status = Map.get(msg, :ord_status)
     active? = leaves_qty != "0" && ord_status not in @closed_order_statuses
 
-    if active?, do: Map.put(orders, order_id, order), else: Map.delete(orders, order_id)
+    orders = drop_superseded(orders, msg, order_id)
+
+    cond do
+      active? && order_id -> Map.put(orders, order_id, order)
+      active? -> orders
+      true -> drop_order(orders, msg)
+    end
   end
 
-  defp apply_execution_report(positions, msg, order, order_id, state) do
-    ord_status = Map.get(msg, :ord_status)
+  defp drop_superseded(orders, msg, order_id) do
+    case Map.get(msg, :orig_cl_ord_id) do
+      nil ->
+        orders
+
+      ^order_id ->
+        orders
+
+      orig ->
+        orders
+        |> Enum.reject(fn {key, tracked} ->
+          key == orig or Map.get(tracked, :cl_ord_id) == orig or
+            Map.get(tracked, :order_id) == orig
+        end)
+        |> Map.new()
+    end
+  end
+
+  @doc false
+  def drop_order(orders, msg) do
+    ids =
+      [Map.get(msg, :order_id), Map.get(msg, :orig_cl_ord_id), Map.get(msg, :cl_ord_id)]
+      |> Enum.reject(&is_nil/1)
+      |> MapSet.new()
+
+    orders
+    |> Enum.reject(fn {key, tracked} ->
+      MapSet.member?(ids, key) or
+        MapSet.member?(ids, Map.get(tracked, :order_id)) or
+        MapSet.member?(ids, Map.get(tracked, :cl_ord_id))
+    end)
+    |> Map.new()
+  end
+
+  @doc "Net signed quantity from a position report's long and short quantities."
+  @spec net_quantity(binary() | integer() | nil, binary() | integer() | nil) :: integer()
+  def net_quantity(long_qty, short_qty) do
+    case signed_int(long_qty) do
+      0 -> -abs(signed_int(short_qty))
+      long -> long
+    end
+  end
+
+  @doc false
+  def signed_int(nil), do: 0
+  def signed_int(value) when is_integer(value), do: value
+
+  def signed_int(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {int, _remainder} -> int
+      :error -> 0
+    end
+  end
+
+  @doc false
+  def signed_size(position) do
+    magnitude = position |> Map.get(:size, "0") |> signed_int() |> abs()
+
+    case Map.get(position, :side) do
+      side when side in [:sell, :short] -> -magnitude
+      _long -> magnitude
+    end
+  end
+
+  @doc "Parse a FIX numeric field into a float, defaulting to `0.0`."
+  @spec parse_float(binary() | number() | nil) :: float()
+  def parse_float(nil), do: 0.0
+
+  def parse_float(value) when is_binary(value) do
+    case Float.parse(value) do
+      {float, _remainder} -> float
+      :error -> 0.0
+    end
+  end
+
+  def parse_float(value) when is_number(value), do: value
+
+  @doc false
+  def apply_standard_fill(positions, msg) do
+    symbol = Map.get(msg, :symbol)
     exec_type = Map.get(msg, :exec_type)
-    symbol = Map.get(msg, :symbol)
-    status_report? = exec_type == "I" || Map.get(msg, :mass_status_req_id) != nil
+    last_qty = signed_int(Map.get(msg, :last_qty) || Map.get(msg, :last_shares))
 
     cond do
-      !(symbol && ord_status in ["1", "2"] && !status_report?) ->
-        positions
-
-      Map.get(msg, :fxcm_pos_id) == nil ->
-        positions
-
-      true ->
-        apply_fill(positions, msg, order, order_id, state)
+      is_nil(symbol) -> positions
+      exec_type not in ["1", "2", "F"] -> positions
+      last_qty <= 0 -> positions
+      true -> net_fill_into(positions, symbol, signed_fill(msg, last_qty), msg)
     end
   end
 
-  defp apply_fill(positions, msg, order, order_id, state) do
-    symbol = Map.get(msg, :symbol)
-    side = Map.get(msg, :side)
-    cum_qty = Map.get(msg, :cum_qty) || Map.get(msg, :last_qty) || "0"
-    avg_px = Map.get(msg, :avg_px) || Map.get(msg, :last_px)
+  defp signed_fill(msg, last_qty) do
+    case Map.get(msg, :side) do
+      "1" -> last_qty
+      _sell -> -last_qty
+    end
+  end
 
-    position_id = Map.get(msg, :fxcm_pos_id)
+  defp net_fill_into(positions, symbol, delta, msg) do
+    current = Map.get(positions, symbol)
+    current_net = if current, do: signed_size(current), else: 0
+    new_net = current_net + delta
 
-    remaining_qty =
-      remaining_quantity(Map.get(positions, position_id), Map.get(msg, :fxcm_ord_type), cum_qty)
-
-    Logger.info(
-      "ExecutionReport: symbol=#{symbol}, status=#{Map.get(msg, :ord_status)}, " <>
-        "type=#{Map.get(msg, :exec_type)}, pos_id=#{position_id}, qty=#{cum_qty}, " <>
-        "remaining=#{remaining_qty}, side=#{side}",
-      source: state.process_name
-    )
-
-    if remaining_qty == "0" do
-      Logger.info("Position closed via ExecutionReport: #{position_id}",
-        source: state.process_name
-      )
-
-      Map.delete(positions, position_id)
+    if new_net == 0 do
+      Map.delete(positions, symbol)
     else
-      position = %{
+      Map.put(positions, symbol, %{
         symbol: symbol,
-        size: remaining_qty,
-        side: if(side == "1", do: :buy, else: :sell),
-        avg_price: avg_px,
+        size: Integer.to_string(abs(new_net)),
+        side: if(new_net > 0, do: :buy, else: :sell),
+        avg_price: Map.get(msg, :avg_px) || Map.get(msg, :last_px),
         via: :fill,
-        position_id: position_id,
-        order_id: order_id,
+        position_id: symbol,
+        order_id: Map.get(msg, :order_id) || Map.get(msg, :cl_ord_id),
         last_update: DateTime.utc_now(),
-        data: order
-      }
-
-      Map.put(positions, position_id, position)
+        data: %{}
+      })
     end
   end
 
-  defp remaining_quantity(current_position, "CM", cum_qty) when not is_nil(current_position) do
-    case {Integer.parse(Map.get(current_position, :size, "0")), Integer.parse(cum_qty)} do
-      {{current, _}, {closed, _}} -> "#{max(0, current - closed)}"
-      _ -> "0"
-    end
-  end
-
-  defp remaining_quantity(_current_position, _ord_type, cum_qty), do: cum_qty
-
-  defp apply_position_report(positions, raw_msg, state) do
-    Logger.info("PositionReport raw: #{String.replace(raw_msg, <<1>>, "|")}",
-      source: state.process_name
-    )
-
-    field_map = raw_msg |> Parser.split_fields() |> Map.new()
-
-    symbol = Map.get(field_map, "55")
-    pos_id = Map.get(field_map, "9041") || Map.get(field_map, "721")
-    long_qty = Map.get(field_map, "704")
-    short_qty = Map.get(field_map, "705")
-
-    msg = decode(raw_msg, state)
-    close_cl_ord_id = Map.get(msg, :fxcm_close_cl_ord_id)
-    close_pnl = Map.get(msg, :fxcm_pos_close_pnl)
-    pos_req_type = Map.get(msg, :pos_req_type)
-
-    net = net_quantity(long_qty, short_qty)
-    size = Integer.to_string(abs(net))
-    side = if net >= 0, do: :buy, else: :sell
-
-    Logger.info(
-      "PositionReport: symbol=#{symbol}, pos_id=#{pos_id}, #{side} #{size} (net #{net}), " <>
-        "req_type=#{inspect(pos_req_type)}",
-      source: state.process_name
-    )
+  @doc false
+  def apply_standard_position_report(positions, raw_msg) do
+    fields = raw_msg |> Parser.split_fields() |> Map.new()
+    symbol = Map.get(fields, "55")
+    net = net_quantity(Map.get(fields, "704"), Map.get(fields, "705"))
 
     cond do
-      !pos_id ->
-        Logger.warning("PositionReport missing pos_id, not storing", source: state.process_name)
-        positions
-
-      close_cl_ord_id || close_pnl ->
-        Logger.info("Position closed via PositionReport (close indicators present): #{pos_id}",
-          source: state.process_name
-        )
-
-        Map.delete(positions, pos_id)
-
-      pos_req_type == "1" ->
-        Logger.debug("Skipping trade report (not a position snapshot): #{pos_id}",
-          source: state.process_name
-        )
-
+      is_nil(symbol) ->
         positions
 
       net == 0 ->
-        Logger.info("Position closed via PositionReport (qty=0): #{pos_id}",
-          source: state.process_name
-        )
-
-        Map.delete(positions, pos_id)
+        Map.delete(positions, symbol)
 
       true ->
-        position = %{
+        Map.put(positions, symbol, %{
           symbol: symbol,
-          size: size,
-          side: side,
+          size: Integer.to_string(abs(net)),
+          side: if(net >= 0, do: :buy, else: :sell),
           via: :report,
-          avg_price: open_price(field_map, msg),
-          unrealized_pl: Map.get(field_map, "900") || Map.get(msg, :settl_curr_amt),
-          position_id: pos_id,
-          order_id: Map.get(msg, :order_id),
+          avg_price: Map.get(fields, "730"),
+          unrealized_pl: Map.get(fields, "900"),
+          position_id: symbol,
+          order_id: nil,
           last_update: DateTime.utc_now(),
-          data: Map.delete(msg, :raw)
-        }
-
-        Map.put(positions, pos_id, position)
+          data: %{}
+        })
     end
   end
 
-  defp build_account_summary(%{collateral: collateral}) when is_map(collateral) do
-    balance = parse_float(Map.get(collateral, :end_cash))
-    equity = nonzero_or(parse_float(Map.get(collateral, :total_net_value)), balance)
-    margin_used = parse_float(Map.get(collateral, :fxcm_used_margin))
-    usable = nonzero_or(parse_float(Map.get(collateral, :margin_excess)), equity - margin_used)
-
-    %{
-      account_id: Map.get(collateral, :account) || "N/A",
-      balance: balance,
-      equity: equity,
-      margin_used: margin_used,
-      margin_available: usable,
-      currency: presence(Map.get(collateral, :currency)),
-      unrealized_pnl: 0.0
-    }
-  end
-
-  defp build_account_summary(%{account: account}) when is_binary(account) and account != "" do
+  @doc false
+  def standard_account_summary(%{account: account}) when is_binary(account) and account != "" do
     %{
       account_id: account,
       balance: 0.0,
@@ -418,76 +310,228 @@ defmodule FixAlchemy.Portfolio do
     }
   end
 
-  defp build_account_summary(_state), do: nil
+  def standard_account_summary(_state), do: nil
 
-  defp nonzero_or(value, fallback) when value == 0.0, do: fallback
-  defp nonzero_or(value, _fallback), do: value
+  @doc false
+  def broadcast_diffs(old, new, order_summaries, old_summary, new_summary) do
+    if new.positions != old.positions,
+      do: broadcast(new, "position_raw:", {:position_update, new.positions})
 
-  defp presence(value) when is_binary(value) and value != "", do: value
-  defp presence(_value), do: nil
+    if new.orders != old.orders,
+      do: broadcast(new, "orders:", {:orders_update, order_summaries})
 
-  defp open_price(field_map, msg) do
-    case parse_float(Map.get(field_map, "9121")) do
-      price when price > 0 -> price
-      _zero -> Map.get(msg, :settlement_price) || Map.get(msg, :settl_price)
-    end
+    if new_summary != old_summary,
+      do: broadcast(new, "account:", {:account_update, new_summary})
+
+    :ok
   end
 
-  defp net_quantity(long_qty, short_qty) do
-    case signed_int(long_qty) do
-      0 -> -abs(signed_int(short_qty))
-      long -> long
-    end
+  @doc """
+  Publish `message` on `topic_prefix <> connection_id`.
+
+  For adapter-owned updates the base does not detect; positions, orders, and the
+  account summary are already broadcast on change. No-op without a PubSub module.
+  """
+  @spec broadcast(term(), binary(), term()) :: :ok
+  def broadcast(state, topic_prefix, message) do
+    FixAlchemy.PubSub.broadcast(
+      state.pubsub_module,
+      topic_prefix <> state.connection_id,
+      message
+    )
   end
 
-  defp signed_int(nil), do: 0
-  defp signed_int(value) when is_integer(value), do: value
+  defmacro __using__(_opts) do
+    quote do
+      use GenServer
+      @behaviour FixAlchemy.Portfolio
 
-  defp signed_int(value) when is_binary(value) do
-    case Integer.parse(value) do
-      {int, _remainder} -> int
-      :error -> 0
-    end
-  end
+      require Logger
 
-  defp parse_float(nil), do: 0.0
+      alias FixAlchemy.Parser
 
-  defp parse_float(value) when is_binary(value) do
-    case Float.parse(value) do
-      {float, _remainder} -> float
-      :error -> 0.0
-    end
-  end
+      defstruct [
+        :connection_id,
+        :session_name,
+        :spec_name,
+        :process_name,
+        :pubsub_module,
+        :account,
+        :collateral,
+        positions: %{},
+        orders: %{},
+        extra: %{}
+      ]
 
-  defp parse_float(value) when is_number(value), do: value
+      @type t :: %__MODULE__{}
 
-  defp broadcast_orders_if_changed(state, orders) do
-    if orders != state.orders do
-      maybe_broadcast(
-        state.pubsub_module,
-        "orders:#{state.connection_id}",
-        {:orders_update, FixAlchemy.Orders.summarize_all(orders)}
-      )
-    end
-  end
+      @spec start_link(keyword()) :: GenServer.on_start()
+      def start_link(opts) do
+        connection_id = Keyword.fetch!(opts, :connection_id)
+        session_name = Keyword.get(opts, :session_name, :trading)
 
-  defp broadcast_if_changed(state, positions) do
-    if positions != state.positions do
-      maybe_broadcast(
-        state.pubsub_module,
-        "position_raw:#{state.connection_id}",
-        {:position_update, positions}
-      )
-    end
-  end
+        name =
+          {:via, Registry,
+           {FixAlchemy.Registry, FixAlchemy.Portfolio.registry_key(connection_id, session_name)}}
 
-  defp maybe_broadcast(nil, _topic, _message), do: :ok
+        GenServer.start_link(__MODULE__, opts, name: name)
+      end
 
-  defp maybe_broadcast(pubsub_module, topic, message) do
-    if Code.ensure_loaded?(Phoenix.PubSub) do
-      Phoenix.PubSub.broadcast(pubsub_module, topic, message)
-    else
-      :ok
+      @impl GenServer
+      def init(opts) do
+        {spec_name, _modules} = Parser.init(opts)
+        connection_id = Keyword.fetch!(opts, :connection_id)
+        session_name = Keyword.get(opts, :session_name, :trading)
+
+        FixAlchemy.Session.subscribe_types(
+          connection_id,
+          session_name,
+          self(),
+          subscribed_types()
+        )
+
+        state = %__MODULE__{
+          connection_id: connection_id,
+          session_name: session_name,
+          spec_name: spec_name,
+          process_name: Keyword.get(opts, :process_name, ""),
+          pubsub_module: Keyword.get(opts, :pubsub_module),
+          account: Keyword.get(opts, :account)
+        }
+
+        {:ok, state}
+      end
+
+      @impl GenServer
+      def handle_info({:fix, type, raw, meta}, state) do
+        new_state = handle_message(type, raw, meta, state)
+
+        FixAlchemy.Portfolio.broadcast_diffs(
+          state,
+          new_state,
+          summarize_orders(new_state.orders),
+          build_account_summary(state),
+          build_account_summary(new_state)
+        )
+
+        {:noreply, new_state}
+      end
+
+      def handle_info(_info, state), do: {:noreply, state}
+
+      @impl GenServer
+      def handle_call(:get_account, _from, state), do: {:reply, state.account, state}
+
+      def handle_call(:get_positions, _from, state), do: {:reply, state.positions, state}
+
+      def handle_call({:get_positions_by_symbol, symbol}, _from, state) do
+        positions =
+          state.positions
+          |> Enum.filter(fn {_id, position} -> position.symbol == symbol end)
+          |> Enum.map(fn {_id, position} -> position end)
+
+        {:reply, positions, state}
+      end
+
+      def handle_call({:get_position, position_id}, _from, state),
+        do: {:reply, Map.get(state.positions, position_id), state}
+
+      def handle_call(:get_orders, _from, state), do: {:reply, state.orders, state}
+
+      def handle_call({:get_order, order_id}, _from, state) do
+        order =
+          Map.get(state.orders, order_id) ||
+            Enum.find_value(state.orders, fn {_key, order} ->
+              if Map.get(order, :order_id) == order_id, do: order
+            end)
+
+        {:reply, order, state}
+      end
+
+      def handle_call(:get_collateral, _from, state), do: {:reply, state.collateral, state}
+
+      def handle_call(:get_account_summary, _from, state),
+        do: {:reply, build_account_summary(state), state}
+
+      def handle_call(:get_extra, _from, state), do: {:reply, state.extra, state}
+
+      def handle_call({:get_extra, key}, _from, state),
+        do: {:reply, Map.get(state.extra, key), state}
+
+      @impl FixAlchemy.Portfolio
+      def subscribed_types, do: ["8", "9", "AP", "AO", "j"]
+
+      @impl FixAlchemy.Portfolio
+      def summarize_orders(orders), do: FixAlchemy.Orders.summarize_all(orders)
+
+      @impl FixAlchemy.Portfolio
+      def handle_message("8", raw_msg, _meta, state) do
+        msg = FixAlchemy.Portfolio.decode(raw_msg, state)
+        order = Map.delete(msg, :raw)
+        order_id = Map.get(msg, :cl_ord_id) || Map.get(msg, :order_id)
+
+        orders = FixAlchemy.Portfolio.update_orders(state.orders, order_id, order, msg)
+        positions = apply_execution_report(state.positions, msg, order, order_id, state)
+
+        %{state | orders: orders, positions: positions}
+      end
+
+      def handle_message("9", raw_msg, _meta, state) do
+        msg = FixAlchemy.Portfolio.decode(raw_msg, state)
+
+        Logger.warning(
+          "OrderCancelReject: order=#{Map.get(msg, :orig_cl_ord_id) || Map.get(msg, :cl_ord_id)}, " <>
+            "reason=#{Map.get(msg, :cxl_rej_reason)}, text='#{Map.get(msg, :text)}'",
+          source: state.process_name
+        )
+
+        state
+      end
+
+      def handle_message("AP", raw_msg, _meta, state) do
+        %{state | positions: apply_position_report(state.positions, raw_msg, state)}
+      end
+
+      def handle_message("AO", raw_msg, _meta, state) do
+        msg = FixAlchemy.Portfolio.decode(raw_msg, state)
+
+        Logger.debug(
+          "RequestForPositionsAck received: #{Map.get(msg, :tot_num_reports, "0")} positions, " <>
+            "text='#{Map.get(msg, :text)}'",
+          source: state.process_name
+        )
+
+        state
+      end
+
+      def handle_message("j", raw_msg, _meta, state) do
+        msg = FixAlchemy.Portfolio.decode(raw_msg, state)
+
+        Logger.error(
+          "BusinessMessageReject [#{state.session_name}]: seq=#{Map.get(msg, :ref_seq_num)}, " <>
+            "type=#{Map.get(msg, :ref_msg_type)}, " <>
+            "reason=#{Map.get(msg, :business_reject_reason)}, text='#{Map.get(msg, :text)}'",
+          source: state.process_name
+        )
+
+        state
+      end
+
+      def handle_message(_type, _raw, _meta, state), do: state
+
+      @impl FixAlchemy.Portfolio
+      def apply_execution_report(positions, msg, _order, _order_id, _state),
+        do: FixAlchemy.Portfolio.apply_standard_fill(positions, msg)
+
+      @impl FixAlchemy.Portfolio
+      def apply_position_report(positions, raw_msg, _state),
+        do: FixAlchemy.Portfolio.apply_standard_position_report(positions, raw_msg)
+
+      @impl FixAlchemy.Portfolio
+      def build_account_summary(state),
+        do: FixAlchemy.Portfolio.standard_account_summary(state)
+
+      defoverridable FixAlchemy.Portfolio
     end
   end
 end

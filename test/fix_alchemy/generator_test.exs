@@ -3,7 +3,7 @@ defmodule FixAlchemy.GeneratorTest do
 
   alias FixAlchemy.Generator
 
-  @spec_file Path.join([__DIR__, "..", "..", "priv", "specs", "FIX44.xml"])
+  @spec_file Path.join([__DIR__, "..", "..", "examples", "specs", "FIX44.xml"])
 
   test "default generated directory resolves to a usable path when unconfigured" do
     configured = Application.get_env(:fix_alchemy, :generated_dir)

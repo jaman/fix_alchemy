@@ -3,7 +3,7 @@ defmodule FixAlchemy.SpecParserTest do
 
   alias FixAlchemy.SpecParser
 
-  @spec_file Path.join([__DIR__, "..", "..", "priv", "specs", "FIX44.xml"])
+  @spec_file Path.join([__DIR__, "..", "..", "examples", "specs", "FIX44.xml"])
 
   describe "parse_spec_file/1" do
     test "parses FIX version from XML" do

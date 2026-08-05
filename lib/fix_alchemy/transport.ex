@@ -69,9 +69,8 @@ defmodule FixAlchemy.Transport do
   end
 
   def accept(:ssl, listen_socket, timeout) do
-    with {:ok, socket} <- :ssl.transport_accept(listen_socket, timeout),
-         {:ok, connected} <- :ssl.handshake(socket, timeout) do
-      {:ok, connected}
+    with {:ok, socket} <- :ssl.transport_accept(listen_socket, timeout) do
+      :ssl.handshake(socket, timeout)
     end
   end
 

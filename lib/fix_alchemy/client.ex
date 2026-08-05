@@ -84,7 +84,7 @@ defmodule FixAlchemy.Client do
     * `:password` - FIX password (optional)
     * `:sender_sub_id` - SenderSubID (50), sent when set
     * `:target_sub_id` - TargetSubID (57), sent when set
-    * `:fix_version` - FIX version string (default: "FIX.4.4")
+    * `:fix_version` - BeginString; defaults to the one the dictionary declares
     * `:heartbeat_interval` - Heartbeat interval in seconds (default: 30)
     * `:reset_seq_number` - Reset sequence on login (default: "Y")
     * `:user_on_login` - Send username/password in logon message (default: false)
@@ -372,7 +372,7 @@ defmodule FixAlchemy.Client do
 
   @impl true
   def handle_call(:get_capabilities, _from, state) do
-    [fields_module, _groups_module, messages_module | _rest] = state.engine.spec_modules
+    [fields_module, _groups_module, messages_module | _rest] = state.engine.config.spec_modules
     {:reply, FixAlchemy.Capabilities.from_spec(fields_module, messages_module), state}
   end
 
@@ -454,20 +454,20 @@ defmodule FixAlchemy.Client do
 
   defp update_engine(state, fun), do: %{state | engine: fun.(state.engine)}
 
-  defp process_name(state), do: state.engine.process_name
+  defp process_name(state), do: state.engine.config.process_name
 
-  defp decode(raw_msg, state), do: Parser.process_message(raw_msg, state.engine.spec_name)
+  defp decode(raw_msg, state), do: Parser.process_message(raw_msg, state.engine.config.spec_name)
 
   defp logon_fields(state) do
     [
       {98, 0},
-      {108, state.engine.heartbeat_interval},
+      {108, state.engine.config.heartbeat_interval},
       {141, state.reset_seq_number}
     ] ++ default_appl_ver_id_field(state)
   end
 
   defp default_appl_ver_id_field(state) do
-    case {state.engine.fix_version, state.default_appl_ver_id} do
+    case {state.engine.config.fix_version, state.default_appl_ver_id} do
       {"FIXT" <> _rest, nil} -> [{1137, "9"}]
       {"FIXT" <> _rest, appl_ver_id} -> [{1137, appl_ver_id}]
       _versioned_session -> []

@@ -53,13 +53,15 @@ wherever you keep application data (`priv/specs/` is a common choice) and point
 the engine at it:
 
 ```elixir
-# config/config.exs
-config :fix_alchemy, spec_file: "priv/specs/my_broker.xml"
+FixAlchemy.Client.start_link(spec_file: "priv/specs/my_broker.xml", ...)
 ```
 
-or pass `:spec_file` per connection, which is what a setup with several venues
-does. `examples/specs/FIX44.xml` in this repository is a stock FIX 4.4
-dictionary to test against; it is not shipped with the package.
+A dictionary belongs to the session that uses it, not to the application, so a
+setup with several venues gives each connection its own and they run side by
+side. There is no application-wide default.
+
+`examples/specs/FIX44.xml` in this repository is a stock FIX 4.4 dictionary to
+test against; it is not shipped with the package.
 
 ### FIX 5.0 and later: two dictionaries
 
@@ -68,14 +70,6 @@ dictionary: it defines the session layer — Logon, Logout, Heartbeat,
 TestRequest, ResendRequest, SequenceReset, Reject — and nothing else. The
 business messages live in an application dictionary, `FIX50SP2.xml` or one of
 its siblings. A session on `8=FIXT.1.1` needs both, so give the engine both:
-
-```elixir
-config :fix_alchemy,
-  spec_file: "priv/specs/FIXT1.1.xml",
-  app_spec_file: "priv/specs/FIX50SP2.xml"
-```
-
-or per connection:
 
 ```elixir
 FixAlchemy.connect(
@@ -87,9 +81,8 @@ FixAlchemy.connect(
 )
 ```
 
-Both are also read from the `FIX_SPEC_FILE` and `FIX_APP_SPEC_FILE`
-environment variables, and a backend takes them as the `:fix_spec_path` and
-`:app_spec_path` configuration fields.
+A backend takes the two as the `:fix_spec_path` and `:app_spec_path`
+configuration fields.
 
 The two are merged into one dictionary and one generated module set, named
 after both files. The transport dictionary defines the session layer: every
@@ -361,8 +354,8 @@ implement the `FixAlchemy.PubSub` behaviour and point the engine at it with
 | `:target_sub_id` | — | TargetSubID(57), when the venue requires one |
 | `:password` | — | Password(554), sent when `:user_on_login` is set |
 | `:user_on_login` | `false` | Carry credentials in Logon |
-| `:spec_file` | app config | Path to the dictionary XML |
-| `:app_spec_file` | app config | Path to the application dictionary XML, required when `:spec_file` is a FIXT transport dictionary |
+| `:spec_file` | — | Path to the dictionary XML (required) |
+| `:app_spec_file` | — | Path to the application dictionary XML, required when `:spec_file` is a FIXT transport dictionary |
 | `:pubsub_module` | app config | PubSub server this session publishes on |
 | `:handlers` | `[]` | Subscriber modules supervised with the session |
 | `:session_name` | `:trading` | Names the session within its connection; second element of its registry keys |
@@ -460,7 +453,7 @@ from the Logon rather than its own configuration.
 | `:server_id` | — | Names the server in the registry (required) |
 | `:port` | — | Port to listen on; `0` asks the OS, read it back with `port/1` (required) |
 | `:sessions` | — | Sessions this server accepts, each with `:sender_comp_id` and `:target_comp_id` (required) |
-| `:spec_file` / `:app_spec_file` | app config | The dictionary, as for a client |
+| `:spec_file` / `:app_spec_file` | — | The dictionary, as for a client (required) |
 | `:tls` | `false` | Accept TLS; pass `:certfile` and `:keyfile` in `:tls_opts` |
 | `:ip` | all | Interface to bind |
 | `:authenticate` | — | Function replacing per-session credential checking |

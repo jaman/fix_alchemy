@@ -142,11 +142,14 @@ defmodule FixAlchemy.Dispatch do
 
   defp union_preds(acc, preds, values) do
     Enum.reduce(preds, acc, fn {tag, fun, pid}, acc ->
-      case Map.get(values, tag) do
-        nil -> acc
-        wire -> if fun.(wire), do: MapSet.put(acc, pid), else: acc
-      end
+      union_pred(acc, pid, fun, Map.get(values, tag))
     end)
+  end
+
+  defp union_pred(acc, _pid, _fun, nil), do: acc
+
+  defp union_pred(acc, pid, fun, wire) do
+    if fun.(wire), do: MapSet.put(acc, pid), else: acc
   end
 
   defp routing_tag(dispatch, type, opts) do

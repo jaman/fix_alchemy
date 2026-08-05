@@ -175,18 +175,14 @@ defmodule FixAlchemy.Trading do
 
       positions ->
         Enum.each(positions, fn position ->
-          close_side =
-            case position.side do
-              :buy -> :sell
-              :sell -> :buy
-              :long -> :sell
-              :short -> :buy
-            end
-
+          close_side = closing_side(position.side)
           order(conn, symbol, size, close_side, Keyword.put(opts, :position_effect, "C"))
         end)
     end
   end
+
+  defp closing_side(side) when side in [:buy, :long], do: :sell
+  defp closing_side(side) when side in [:sell, :short], do: :buy
 
   @doc """
   Send a contingency order group (35=E NewOrderList).

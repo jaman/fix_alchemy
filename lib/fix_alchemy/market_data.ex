@@ -296,18 +296,184 @@ defmodule FixAlchemy.MarketData do
     to: FixAlchemy.PubSub,
     as: :broadcast
 
+  @historical_idle_ms 1_500
+  @subscribed_types ["X", "W", "y", "Y"]
+
+  @doc false
+  def subscribed_types, do: @subscribed_types
+
+  @doc false
+  def build_state(module, opts) do
+    {spec_name, _modules} = Parser.init(opts)
+    connection_id = Keyword.fetch!(opts, :connection_id)
+    session_name = Keyword.get(opts, :session_name, :trading)
+
+    FixAlchemy.Session.subscribe_types(connection_id, session_name, self(), @subscribed_types)
+
+    struct!(module,
+      connection_id: connection_id,
+      session_name: session_name,
+      spec_name: spec_name,
+      process_name: Keyword.get(opts, :process_name, ""),
+      pubsub_module: Keyword.get(opts, :pubsub_module)
+    )
+  end
+
+  @doc false
+  def on_quote(raw_msg, state) do
+    data = merge_instrument_meta(state.instruments, extract_quote(raw_msg))
+
+    maybe_broadcast(
+      state.pubsub_module,
+      "instruments:#{state.connection_id}:#{data.sym}",
+      {:market_data_update, state.connection_id, data.sym, data}
+    )
+
+    %{state | instruments: Map.put(state.instruments, data.sym, data)}
+  end
+
+  @doc false
+  def on_snapshot(raw_msg, state) do
+    fields = Parser.split_fields(raw_msg)
+
+    case historical_request_id(fields, state.historical_requests) do
+      nil -> state
+      request_id -> accumulate_candle(state, request_id, fields)
+    end
+  end
+
+  @doc false
+  def on_request_reject(raw_msg, state) do
+    fields = Parser.split_fields(raw_msg)
+    text = field_value(fields, "58")
+
+    case historical_request_id(fields, state.historical_requests) do
+      nil ->
+        Logger.warning("MarketDataRequestReject: #{text}", source: state.process_name)
+        state
+
+      request_id ->
+        fail_historical(state, request_id, {:rejected, text})
+    end
+  end
+
+  @doc false
+  def on_security_list(module, raw_msg, state) do
+    msg = Parser.process_message(raw_msg, state.spec_name)
+    entries = security_list_entries(msg, &module.instrument_meta/1)
+
+    instruments =
+      Enum.reduce(entries, state.instruments, fn {symbol, meta}, acc ->
+        Map.update(acc, symbol, meta, &Map.merge(&1, meta))
+      end)
+
+    Logger.info(
+      "SecurityList received: #{length(entries)} symbols in message, " <>
+        "#{map_size(instruments)} known"
+    )
+
+    maybe_broadcast(
+      state.pubsub_module,
+      "instruments:#{state.connection_id}",
+      {:instruments_update, state.connection_id, Map.keys(instruments)}
+    )
+
+    %{state | instruments: instruments}
+  end
+
+  @doc false
+  def on_idle(request_id, state) do
+    if Map.has_key?(state.historical_requests, request_id) do
+      complete_historical(state, request_id)
+    else
+      state
+    end
+  end
+
+  @doc false
+  def on_timeout(request_id, state) do
+    case Map.get(state.historical_requests, request_id) do
+      nil -> state
+      %{candles: []} -> fail_historical(state, request_id, :timeout)
+      _has_candles -> complete_historical(state, request_id)
+    end
+  end
+
+  @doc false
+  def request_historical(module, symbol, opts, from, state) do
+    case Registry.lookup(FixAlchemy.Registry, {state.connection_id, state.session_name}) do
+      [{client, _}] -> start_historical(module, client, symbol, opts, from, state)
+      [] -> {:reply, {:error, :no_session}, state}
+    end
+  end
+
+  defp start_historical(module, client, symbol, opts, from, state) do
+    request_id = "hist_#{System.unique_integer([:positive])}"
+
+    FixAlchemy.Client.send_custom_message(
+      client,
+      {"V", module.historical_request_fields(request_id, symbol, opts)}
+    )
+
+    timeout = Keyword.get(opts, :timeout, @default_historical_timeout_ms)
+    overall_timer = Process.send_after(self(), {:historical_timeout, request_id}, timeout)
+
+    request = %{from: from, candles: [], idle_timer: nil, overall_timer: overall_timer}
+    requests = Map.put(state.historical_requests, request_id, request)
+
+    {:noreply, %{state | historical_requests: requests}}
+  end
+
+  defp accumulate_candle(state, request_id, fields) do
+    request = Map.fetch!(state.historical_requests, request_id)
+    if request.idle_timer, do: Process.cancel_timer(request.idle_timer)
+
+    idle_timer = Process.send_after(self(), {:historical_idle, request_id}, @historical_idle_ms)
+    candles = collect_candle(fields, request.candles, state.process_name)
+
+    request = %{request | candles: candles, idle_timer: idle_timer}
+    %{state | historical_requests: Map.put(state.historical_requests, request_id, request)}
+  end
+
+  defp collect_candle(fields, candles, process_name) do
+    case candle_from_fields(fields) do
+      nil ->
+        Logger.warning("Historical snapshot without a parsable candle: #{inspect(fields)}",
+          source: process_name
+        )
+
+        candles
+
+      candle ->
+        [candle | candles]
+    end
+  end
+
+  defp complete_historical(state, request_id) do
+    {request, remaining} = pop_historical(state, request_id)
+    GenServer.reply(request.from, {:ok, Enum.sort_by(request.candles, & &1.time)})
+    %{state | historical_requests: remaining}
+  end
+
+  defp fail_historical(state, request_id, reason) do
+    {request, remaining} = pop_historical(state, request_id)
+    GenServer.reply(request.from, {:error, reason})
+    %{state | historical_requests: remaining}
+  end
+
+  defp pop_historical(state, request_id) do
+    {request, remaining} = Map.pop(state.historical_requests, request_id)
+    if request.idle_timer, do: Process.cancel_timer(request.idle_timer)
+    Process.cancel_timer(request.overall_timer)
+    {request, remaining}
+  end
+
   defmacro __using__(_opts) do
     quote do
       use GenServer
       @behaviour FixAlchemy.MarketData
 
-      require Logger
-
       alias FixAlchemy.MarketData, as: Base
-      alias FixAlchemy.Parser
-
-      @subscribed_types ["X", "W", "y", "Y"]
-      @historical_idle_ms 1_500
 
       defstruct [
         :connection_id,
@@ -333,125 +499,32 @@ defmodule FixAlchemy.MarketData do
       end
 
       @impl GenServer
-      def init(opts) do
-        {spec_name, _modules} = Parser.init(opts)
-        connection_id = Keyword.fetch!(opts, :connection_id)
-        session_name = Keyword.get(opts, :session_name, :trading)
-
-        FixAlchemy.Session.subscribe_types(connection_id, session_name, self(), @subscribed_types)
-
-        state = %__MODULE__{
-          connection_id: connection_id,
-          session_name: session_name,
-          spec_name: spec_name,
-          process_name: Keyword.get(opts, :process_name, ""),
-          pubsub_module: Keyword.get(opts, :pubsub_module)
-        }
-
-        {:ok, state}
-      end
+      def init(opts), do: {:ok, Base.build_state(__MODULE__, opts)}
 
       @impl GenServer
-      def handle_info({:fix, "X", raw_msg, _meta}, state) do
-        data = Base.merge_instrument_meta(state.instruments, Base.extract_quote(raw_msg))
-        instruments = Map.put(state.instruments, data.sym, data)
+      def handle_info({:fix, "X", raw_msg, _meta}, state),
+        do: {:noreply, Base.on_quote(raw_msg, state)}
 
-        Base.maybe_broadcast(
-          state.pubsub_module,
-          "instruments:#{state.connection_id}:#{data.sym}",
-          {:market_data_update, state.connection_id, data.sym, data}
-        )
+      def handle_info({:fix, "W", raw_msg, _meta}, state),
+        do: {:noreply, Base.on_snapshot(raw_msg, state)}
 
-        {:noreply, %{state | instruments: instruments}}
-      end
+      def handle_info({:fix, "Y", raw_msg, _meta}, state),
+        do: {:noreply, Base.on_request_reject(raw_msg, state)}
 
-      def handle_info({:fix, "W", raw_msg, _meta}, state) do
-        fields = Parser.split_fields(raw_msg)
+      def handle_info({:fix, "y", raw_msg, _meta}, state),
+        do: {:noreply, Base.on_security_list(__MODULE__, raw_msg, state)}
 
-        case Base.historical_request_id(fields, state.historical_requests) do
-          nil -> {:noreply, state}
-          request_id -> {:noreply, accumulate_candle(state, request_id, fields)}
-        end
-      end
+      def handle_info({:historical_idle, request_id}, state),
+        do: {:noreply, Base.on_idle(request_id, state)}
 
-      def handle_info({:fix, "Y", raw_msg, _meta}, state) do
-        fields = Parser.split_fields(raw_msg)
-        text = Base.field_value(fields, "58")
-
-        case Base.historical_request_id(fields, state.historical_requests) do
-          nil ->
-            Logger.warning("MarketDataRequestReject: #{text}", source: state.process_name)
-            {:noreply, state}
-
-          request_id ->
-            {:noreply, fail_historical(state, request_id, {:rejected, text})}
-        end
-      end
-
-      def handle_info({:fix, "y", raw_msg, _meta}, state) do
-        msg = Parser.process_message(raw_msg, state.spec_name)
-        entries = Base.security_list_entries(msg, &instrument_meta/1)
-
-        instruments =
-          Enum.reduce(entries, state.instruments, fn {symbol, meta}, acc ->
-            Map.update(acc, symbol, meta, &Map.merge(&1, meta))
-          end)
-
-        Logger.info(
-          "SecurityList received: #{length(entries)} symbols in message, " <>
-            "#{map_size(instruments)} known"
-        )
-
-        Base.maybe_broadcast(
-          state.pubsub_module,
-          "instruments:#{state.connection_id}",
-          {:instruments_update, state.connection_id, Map.keys(instruments)}
-        )
-
-        {:noreply, %{state | instruments: instruments}}
-      end
-
-      def handle_info({:historical_idle, request_id}, state) do
-        if Map.has_key?(state.historical_requests, request_id) do
-          {:noreply, complete_historical(state, request_id)}
-        else
-          {:noreply, state}
-        end
-      end
-
-      def handle_info({:historical_timeout, request_id}, state) do
-        case Map.get(state.historical_requests, request_id) do
-          nil -> {:noreply, state}
-          %{candles: []} -> {:noreply, fail_historical(state, request_id, :timeout)}
-          _has_candles -> {:noreply, complete_historical(state, request_id)}
-        end
-      end
+      def handle_info({:historical_timeout, request_id}, state),
+        do: {:noreply, Base.on_timeout(request_id, state)}
 
       def handle_info(_info, state), do: {:noreply, state}
 
       @impl GenServer
-      def handle_call({:historical_candles, symbol, opts}, from, state) do
-        case Registry.lookup(FixAlchemy.Registry, {state.connection_id, state.session_name}) do
-          [{client, _}] ->
-            request_id = "hist_#{System.unique_integer([:positive])}"
-
-            FixAlchemy.Client.send_custom_message(
-              client,
-              {"V", historical_request_fields(request_id, symbol, opts)}
-            )
-
-            timeout = Keyword.get(opts, :timeout, Base.default_historical_timeout_ms())
-            overall_timer = Process.send_after(self(), {:historical_timeout, request_id}, timeout)
-
-            request = %{from: from, candles: [], idle_timer: nil, overall_timer: overall_timer}
-            requests = Map.put(state.historical_requests, request_id, request)
-
-            {:noreply, %{state | historical_requests: requests}}
-
-          [] ->
-            {:reply, {:error, :no_session}, state}
-        end
-      end
+      def handle_call({:historical_candles, symbol, opts}, from, state),
+        do: Base.request_historical(__MODULE__, symbol, opts, from, state)
 
       def handle_call({:get_instrument, symbol}, _from, state),
         do: {:reply, state.instruments[symbol], state}
@@ -474,51 +547,6 @@ defmodule FixAlchemy.MarketData do
           {146, "1"},
           {55, symbol}
         ]
-      end
-
-      defp accumulate_candle(state, request_id, fields) do
-        request = Map.fetch!(state.historical_requests, request_id)
-        if request.idle_timer, do: Process.cancel_timer(request.idle_timer)
-
-        idle_timer =
-          Process.send_after(self(), {:historical_idle, request_id}, @historical_idle_ms)
-
-        candles =
-          case Base.candle_from_fields(fields) do
-            nil ->
-              Logger.warning(
-                "Historical snapshot without a parsable candle: #{inspect(fields)}",
-                source: state.process_name
-              )
-
-              request.candles
-
-            candle ->
-              [candle | request.candles]
-          end
-
-        request = %{request | candles: candles, idle_timer: idle_timer}
-        %{state | historical_requests: Map.put(state.historical_requests, request_id, request)}
-      end
-
-      defp complete_historical(state, request_id) do
-        {request, remaining} = pop_historical(state, request_id)
-        candles = request.candles |> Enum.sort_by(& &1.time)
-        GenServer.reply(request.from, {:ok, candles})
-        %{state | historical_requests: remaining}
-      end
-
-      defp fail_historical(state, request_id, reason) do
-        {request, remaining} = pop_historical(state, request_id)
-        GenServer.reply(request.from, {:error, reason})
-        %{state | historical_requests: remaining}
-      end
-
-      defp pop_historical(state, request_id) do
-        {request, remaining} = Map.pop(state.historical_requests, request_id)
-        if request.idle_timer, do: Process.cancel_timer(request.idle_timer)
-        Process.cancel_timer(request.overall_timer)
-        {request, remaining}
       end
 
       defoverridable FixAlchemy.MarketData

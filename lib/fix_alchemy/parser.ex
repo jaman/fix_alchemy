@@ -43,14 +43,13 @@ defmodule FixAlchemy.Parser do
   transport dictionary defining the session layer and the application
   dictionary everything else.
 
+  Dictionaries belong to the session that uses them, not to the application, so
+  connections to venues speaking different dialects run side by side.
+
   ## Options
-    * `:spec_file` - Path to the FIX dictionary XML. Falls back to
-      `config :fix_alchemy, :spec_file`, then to the `FIX_SPEC_FILE`
-      environment variable. Required.
+    * `:spec_file` - Path to the FIX dictionary XML. Required.
     * `:app_spec_file` - Path to the application dictionary XML, required
-      when `:spec_file` is a FIXT transport dictionary. Falls back to
-      `config :fix_alchemy, :app_spec_file`, then to the `FIX_APP_SPEC_FILE`
-      environment variable.
+      when `:spec_file` is a FIXT transport dictionary.
 
   ## Returns
     * `{spec_name, modules}` - Spec name for lookups and generated modules
@@ -82,22 +81,16 @@ defmodule FixAlchemy.Parser do
   end
 
   defp spec_file(opts) do
-    opts[:spec_file] ||
-      Application.get_env(:fix_alchemy, :spec_file) ||
-      System.get_env("FIX_SPEC_FILE") ||
+    Keyword.get(opts, :spec_file) ||
       raise """
-      FIX spec file required. Configure via:
-      1. Option: Parser.init(spec_file: "path/to/spec.xml")
-      2. Config: config :fix_alchemy, spec_file: "path/to/spec.xml"
-      3. Env var: FIX_SPEC_FILE=path/to/spec.xml
+      A session must name its dictionary: Parser.init(spec_file: "path/to/spec.xml").
+
+      Dictionaries are per session, so connections to venues speaking different
+      dialects run side by side. There is no application-wide default.
       """
   end
 
-  defp app_spec_file(opts) do
-    opts[:app_spec_file] ||
-      Application.get_env(:fix_alchemy, :app_spec_file) ||
-      System.get_env("FIX_APP_SPEC_FILE")
-  end
+  defp app_spec_file(opts), do: Keyword.get(opts, :app_spec_file)
 
   @doc """
   Parse FIX message data from a buffer.
@@ -412,19 +405,30 @@ defmodule FixAlchemy.Parser do
     case :binary.split(segment, "=") do
       [tag, inline_value] ->
         if fields_module.data_tag?(tag) do
-          case slice_data_value(bin, byte_size(tag) + 1, previous_value) do
-            {:ok, value, remaining} ->
-              data_aware_split(remaining, fields_module, value, [{tag, value} | acc])
-
-            :error ->
-              data_aware_split(rest, fields_module, inline_value, [{tag, inline_value} | acc])
-          end
+          split_data_field(
+            %{bin: bin, rest: rest, tag: tag, inline: inline_value},
+            fields_module,
+            previous_value,
+            acc
+          )
         else
           data_aware_split(rest, fields_module, inline_value, [{tag, inline_value} | acc])
         end
 
       [_no_equals] ->
         data_aware_split(rest, fields_module, nil, acc)
+    end
+  end
+
+  defp split_data_field(field, fields_module, previous_value, acc) do
+    %{bin: bin, rest: rest, tag: tag, inline: inline_value} = field
+
+    case slice_data_value(bin, byte_size(tag) + 1, previous_value) do
+      {:ok, value, remaining} ->
+        data_aware_split(remaining, fields_module, value, [{tag, value} | acc])
+
+      :error ->
+        data_aware_split(rest, fields_module, inline_value, [{tag, inline_value} | acc])
     end
   end
 

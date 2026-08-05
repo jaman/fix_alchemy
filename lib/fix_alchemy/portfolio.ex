@@ -445,14 +445,122 @@ defmodule FixAlchemy.Portfolio do
     )
   end
 
+  @doc false
+  def build_state(module, opts) do
+    {spec_name, _modules} = Parser.init(opts)
+    connection_id = Keyword.fetch!(opts, :connection_id)
+    session_name = Keyword.get(opts, :session_name, :trading)
+
+    FixAlchemy.Session.subscribe_types(
+      connection_id,
+      session_name,
+      self(),
+      module.subscribed_types()
+    )
+
+    struct!(module,
+      connection_id: connection_id,
+      session_name: session_name,
+      spec_name: spec_name,
+      process_name: Keyword.get(opts, :process_name, ""),
+      pubsub_module: Keyword.get(opts, :pubsub_module),
+      default_account: Keyword.get(opts, :account)
+    )
+  end
+
+  @doc false
+  def positions_by_symbol(state, symbol) do
+    state.positions
+    |> Enum.filter(fn {_id, position} -> position.symbol == symbol end)
+    |> Enum.map(fn {_id, position} -> position end)
+  end
+
+  @doc false
+  def find_order(state, order_id) do
+    Map.get(state.orders, order_id) ||
+      Enum.find_value(state.orders, fn {_key, order} ->
+        if Map.get(order, :order_id) == order_id, do: order
+      end)
+  end
+
+  @doc false
+  def on_execution_report(module, raw_msg, state) do
+    msg = decode(raw_msg, state)
+    order = Map.delete(msg, :raw)
+    order_id = Map.get(msg, :cl_ord_id) || Map.get(msg, :order_id)
+
+    orders = update_orders(state.orders, order_id, order, msg)
+    positions = module.apply_execution_report(state.positions, msg, order, order_id, state)
+    state = observe_account(state, Map.get(msg, :account))
+
+    %{state | orders: orders, positions: positions}
+  end
+
+  @doc false
+  def on_position_report(module, raw_msg, state) do
+    state = observe_reported_account(state, raw_msg)
+    %{state | positions: module.apply_position_report(state.positions, raw_msg, state)}
+  end
+
+  @doc false
+  def on_cancel_reject(raw_msg, state) do
+    msg = decode(raw_msg, state)
+
+    Logger.warning(
+      "OrderCancelReject: order=#{Map.get(msg, :orig_cl_ord_id) || Map.get(msg, :cl_ord_id)}, " <>
+        "reason=#{Map.get(msg, :cxl_rej_reason)}, text='#{Map.get(msg, :text)}'",
+      source: state.process_name
+    )
+
+    state
+  end
+
+  @doc false
+  def on_positions_ack(raw_msg, state) do
+    msg = decode(raw_msg, state)
+
+    Logger.debug(
+      "RequestForPositionsAck received: #{Map.get(msg, :tot_num_reports, "0")} positions, " <>
+        "text='#{Map.get(msg, :text)}'",
+      source: state.process_name
+    )
+
+    state
+  end
+
+  @doc false
+  def on_business_reject(raw_msg, state) do
+    msg = decode(raw_msg, state)
+
+    Logger.error(
+      "BusinessMessageReject [#{state.session_name}]: seq=#{Map.get(msg, :ref_seq_num)}, " <>
+        "type=#{Map.get(msg, :ref_msg_type)}, " <>
+        "reason=#{Map.get(msg, :business_reject_reason)}, text='#{Map.get(msg, :text)}'",
+      source: state.process_name
+    )
+
+    state
+  end
+
+  @doc false
+  def broadcast_change(module, old, new) do
+    broadcast_diffs(
+      old,
+      new,
+      module.summarize_orders(new.orders),
+      module.build_account_summary(old),
+      module.build_account_summary(new)
+    )
+
+    new
+  end
+
   defmacro __using__(_opts) do
     quote do
       use GenServer
       @behaviour FixAlchemy.Portfolio
 
-      require Logger
-
-      alias FixAlchemy.Parser
+      alias FixAlchemy.Portfolio, as: Base
 
       defstruct [
         :connection_id,
@@ -475,56 +583,32 @@ defmodule FixAlchemy.Portfolio do
       def start_link(opts) do
         connection_id = Keyword.fetch!(opts, :connection_id)
         session_name = Keyword.get(opts, :session_name, :trading)
+        key = Base.registry_key(connection_id, session_name)
 
-        name =
-          {:via, Registry,
-           {FixAlchemy.Registry, FixAlchemy.Portfolio.registry_key(connection_id, session_name)}}
-
-        GenServer.start_link(__MODULE__, opts, name: name)
+        GenServer.start_link(__MODULE__, opts, name: {:via, Registry, {FixAlchemy.Registry, key}})
       end
 
       @impl GenServer
-      def init(opts) do
-        {spec_name, _modules} = Parser.init(opts)
-        connection_id = Keyword.fetch!(opts, :connection_id)
-        session_name = Keyword.get(opts, :session_name, :trading)
-
-        FixAlchemy.Session.subscribe_types(
-          connection_id,
-          session_name,
-          self(),
-          subscribed_types()
-        )
-
-        state = %__MODULE__{
-          connection_id: connection_id,
-          session_name: session_name,
-          spec_name: spec_name,
-          process_name: Keyword.get(opts, :process_name, ""),
-          pubsub_module: Keyword.get(opts, :pubsub_module),
-          default_account: Keyword.get(opts, :account)
-        }
-
-        {:ok, state}
-      end
+      def init(opts), do: {:ok, Base.build_state(__MODULE__, opts)}
 
       @impl GenServer
       def handle_info({:fix, type, raw, meta}, state) do
-        {:noreply, broadcast_change(state, handle_message(type, raw, meta, state))}
+        {:noreply,
+         Base.broadcast_change(__MODULE__, state, handle_message(type, raw, meta, state))}
       end
 
       def handle_info(_info, state), do: {:noreply, state}
 
       @impl GenServer
       def handle_call(:get_account, _from, state),
-        do: {:reply, FixAlchemy.Portfolio.active_account(state), state}
+        do: {:reply, Base.active_account(state), state}
 
-      def handle_call(:list_accounts, _from, state),
-        do: {:reply, FixAlchemy.Portfolio.accounts(state), state}
+      def handle_call(:list_accounts, _from, state), do: {:reply, Base.accounts(state), state}
 
       def handle_call({:set_active_account, account}, _from, state) do
-        if account in FixAlchemy.Portfolio.accounts(state) do
-          {:reply, :ok, broadcast_change(state, %{state | active_account: account})}
+        if account in Base.accounts(state) do
+          chosen = Base.broadcast_change(__MODULE__, state, %{state | active_account: account})
+          {:reply, :ok, chosen}
         else
           {:reply, {:error, :unknown_account}, state}
         end
@@ -532,32 +616,19 @@ defmodule FixAlchemy.Portfolio do
 
       def handle_call(:get_positions, _from, state), do: {:reply, state.positions, state}
 
-      def handle_call({:get_positions_by_symbol, symbol}, _from, state) do
-        positions =
-          state.positions
-          |> Enum.filter(fn {_id, position} -> position.symbol == symbol end)
-          |> Enum.map(fn {_id, position} -> position end)
-
-        {:reply, positions, state}
-      end
+      def handle_call({:get_positions_by_symbol, symbol}, _from, state),
+        do: {:reply, Base.positions_by_symbol(state, symbol), state}
 
       def handle_call({:get_position, position_id}, _from, state),
         do: {:reply, Map.get(state.positions, position_id), state}
 
       def handle_call(:get_orders, _from, state), do: {:reply, state.orders, state}
 
-      def handle_call({:get_order, order_id}, _from, state) do
-        order =
-          Map.get(state.orders, order_id) ||
-            Enum.find_value(state.orders, fn {_key, order} ->
-              if Map.get(order, :order_id) == order_id, do: order
-            end)
-
-        {:reply, order, state}
-      end
+      def handle_call({:get_order, order_id}, _from, state),
+        do: {:reply, Base.find_order(state, order_id), state}
 
       def handle_call(:get_collateral, _from, state),
-        do: {:reply, FixAlchemy.Portfolio.collateral(state), state}
+        do: {:reply, Base.collateral(state), state}
 
       def handle_call(:get_account_summary, _from, state),
         do: {:reply, build_account_summary(state), state}
@@ -574,87 +645,30 @@ defmodule FixAlchemy.Portfolio do
       def summarize_orders(orders), do: FixAlchemy.Orders.summarize_all(orders)
 
       @impl FixAlchemy.Portfolio
-      def handle_message("8", raw_msg, _meta, state) do
-        msg = FixAlchemy.Portfolio.decode(raw_msg, state)
-        order = Map.delete(msg, :raw)
-        order_id = Map.get(msg, :cl_ord_id) || Map.get(msg, :order_id)
+      def handle_message("8", raw_msg, _meta, state),
+        do: Base.on_execution_report(__MODULE__, raw_msg, state)
 
-        orders = FixAlchemy.Portfolio.update_orders(state.orders, order_id, order, msg)
-        positions = apply_execution_report(state.positions, msg, order, order_id, state)
+      def handle_message("9", raw_msg, _meta, state), do: Base.on_cancel_reject(raw_msg, state)
 
-        state = FixAlchemy.Portfolio.observe_account(state, Map.get(msg, :account))
+      def handle_message("AP", raw_msg, _meta, state),
+        do: Base.on_position_report(__MODULE__, raw_msg, state)
 
-        %{state | orders: orders, positions: positions}
-      end
+      def handle_message("AO", raw_msg, _meta, state), do: Base.on_positions_ack(raw_msg, state)
 
-      def handle_message("9", raw_msg, _meta, state) do
-        msg = FixAlchemy.Portfolio.decode(raw_msg, state)
-
-        Logger.warning(
-          "OrderCancelReject: order=#{Map.get(msg, :orig_cl_ord_id) || Map.get(msg, :cl_ord_id)}, " <>
-            "reason=#{Map.get(msg, :cxl_rej_reason)}, text='#{Map.get(msg, :text)}'",
-          source: state.process_name
-        )
-
-        state
-      end
-
-      def handle_message("AP", raw_msg, _meta, state) do
-        state = FixAlchemy.Portfolio.observe_reported_account(state, raw_msg)
-
-        %{state | positions: apply_position_report(state.positions, raw_msg, state)}
-      end
-
-      def handle_message("AO", raw_msg, _meta, state) do
-        msg = FixAlchemy.Portfolio.decode(raw_msg, state)
-
-        Logger.debug(
-          "RequestForPositionsAck received: #{Map.get(msg, :tot_num_reports, "0")} positions, " <>
-            "text='#{Map.get(msg, :text)}'",
-          source: state.process_name
-        )
-
-        state
-      end
-
-      def handle_message("j", raw_msg, _meta, state) do
-        msg = FixAlchemy.Portfolio.decode(raw_msg, state)
-
-        Logger.error(
-          "BusinessMessageReject [#{state.session_name}]: seq=#{Map.get(msg, :ref_seq_num)}, " <>
-            "type=#{Map.get(msg, :ref_msg_type)}, " <>
-            "reason=#{Map.get(msg, :business_reject_reason)}, text='#{Map.get(msg, :text)}'",
-          source: state.process_name
-        )
-
-        state
-      end
+      def handle_message("j", raw_msg, _meta, state), do: Base.on_business_reject(raw_msg, state)
 
       def handle_message(_type, _raw, _meta, state), do: state
 
       @impl FixAlchemy.Portfolio
       def apply_execution_report(positions, msg, _order, _order_id, _state),
-        do: FixAlchemy.Portfolio.apply_standard_fill(positions, msg)
+        do: Base.apply_standard_fill(positions, msg)
 
       @impl FixAlchemy.Portfolio
       def apply_position_report(positions, raw_msg, _state),
-        do: FixAlchemy.Portfolio.apply_standard_position_report(positions, raw_msg)
+        do: Base.apply_standard_position_report(positions, raw_msg)
 
       @impl FixAlchemy.Portfolio
-      def build_account_summary(state),
-        do: FixAlchemy.Portfolio.standard_account_summary(state)
-
-      defp broadcast_change(old, new) do
-        FixAlchemy.Portfolio.broadcast_diffs(
-          old,
-          new,
-          summarize_orders(new.orders),
-          build_account_summary(old),
-          build_account_summary(new)
-        )
-
-        new
-      end
+      def build_account_summary(state), do: Base.standard_account_summary(state)
 
       defoverridable FixAlchemy.Portfolio
     end

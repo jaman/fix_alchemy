@@ -35,8 +35,7 @@ defmodule FixAlchemy.SessionStoreTest do
         {"52", stamp()}
       ]
       |> then(&override(&1, fields))
-      |> Enum.map(fn {tag, value} -> "#{tag}=#{value}" end)
-      |> Enum.join(@soh)
+      |> Enum.map_join(@soh, fn {tag, value} -> "#{tag}=#{value}" end)
 
     body = @soh <> body <> @soh
     framed = "8=FIX.4.4" <> @soh <> "9=#{byte_size(body) - 1}" <> body

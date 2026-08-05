@@ -107,8 +107,7 @@ defmodule FixAlchemy.FakeFixServer do
   defp frame(msg_type, fields) do
     body =
       ([{"35", msg_type}, {"49", "FAKE"}, {"56", "TESTCLIENT"}] ++ fields)
-      |> Enum.map(fn {tag, value} -> "#{tag}=#{value}" end)
-      |> Enum.join(@soh)
+      |> Enum.map_join(@soh, fn {tag, value} -> "#{tag}=#{value}" end)
 
     body = body <> @soh
     "8=FIX.4.4#{@soh}9=#{byte_size(body)}#{@soh}#{body}"

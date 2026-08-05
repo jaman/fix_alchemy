@@ -133,7 +133,7 @@ defmodule FixAlchemy.Server.Session do
 
   @impl true
   def handle_call(:session_key, _from, state) do
-    {:reply, {state.engine.connection_id, state.engine.session_name}, state}
+    {:reply, {state.engine.config.connection_id, state.engine.config.session_name}, state}
   end
 
   @impl true
@@ -198,8 +198,8 @@ defmodule FixAlchemy.Server.Session do
   def terminate(reason, state) do
     if state.engine do
       SessionStatus.mark_down(
-        state.engine.connection_id,
-        state.engine.session_name,
+        state.engine.config.connection_id,
+        state.engine.config.session_name,
         reason
       )
 
@@ -254,8 +254,8 @@ defmodule FixAlchemy.Server.Session do
 
     case register(engine, opts) do
       :ok ->
-        MessageLog.record(engine.connection_id, :in, raw, engine.session_name)
-        SessionStatus.put(engine.connection_id, engine.session_name, :connected)
+        MessageLog.record(engine.config.connection_id, :in, raw, engine.config.session_name)
+        SessionStatus.put(engine.config.connection_id, engine.config.session_name, :connected)
 
         engine
         |> negotiate_sequence(match)
@@ -288,10 +288,10 @@ defmodule FixAlchemy.Server.Session do
     |> Engine.reach_milestone(:ready)
     |> Engine.schedule_liveness()
     |> tap(fn engine ->
-      SessionStatus.put(engine.connection_id, engine.session_name, :logged_in)
+      SessionStatus.put(engine.config.connection_id, engine.config.session_name, :logged_in)
 
-      Logger.info("Logon accepted from #{engine.target_comp_id}",
-        source: engine.process_name
+      Logger.info("Logon accepted from #{engine.config.target_comp_id}",
+        source: engine.config.process_name
       )
     end)
   end
@@ -346,7 +346,7 @@ defmodule FixAlchemy.Server.Session do
 
   defp register(engine, opts) do
     roles = Keyword.get(opts, :session_roles, [:trading, :market_data])
-    key = {engine.connection_id, engine.session_name}
+    key = {engine.config.connection_id, engine.config.session_name}
 
     case Registry.register(FixAlchemy.Registry, key, roles) do
       {:ok, _pid} -> :ok
@@ -391,7 +391,7 @@ defmodule FixAlchemy.Server.Session do
 
   defp apply_action({:logon, _raw}, state) do
     Logger.warning("Second Logon on an established session, closing",
-      source: state.engine.process_name
+      source: state.engine.config.process_name
     )
 
     engine = Engine.send_message(state.engine, "5", [{58, "Logon received on an open session"}])
@@ -401,14 +401,16 @@ defmodule FixAlchemy.Server.Session do
   defp apply_action({:logout, raw}, state) do
     text = value(Parser.split_fields(raw), "58")
 
-    Logger.info("Logout received#{if text, do: ": #{text}"}", source: state.engine.process_name)
+    Logger.info("Logout received#{if text, do: ": #{text}"}",
+      source: state.engine.config.process_name
+    )
 
     engine = Engine.send_message(state.engine, "5", [{58, "Logout acknowledged"}])
     {:stop, :normal, %{state | engine: engine}}
   end
 
   defp apply_action({:disconnect, reason}, state) do
-    Logger.info("Ending session: #{inspect(reason)}", source: state.engine.process_name)
+    Logger.info("Ending session: #{inspect(reason)}", source: state.engine.config.process_name)
     {:stop, :normal, state}
   end
 end

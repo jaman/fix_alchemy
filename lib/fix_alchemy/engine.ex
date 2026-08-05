@@ -46,6 +46,7 @@ defmodule FixAlchemy.Engine do
   require Logger
 
   alias FixAlchemy.Dispatch
+  alias FixAlchemy.Engine.Session
   alias FixAlchemy.Engine.Validation
   alias FixAlchemy.MessageLog
   alias FixAlchemy.MessageStore
@@ -57,41 +58,25 @@ defmodule FixAlchemy.Engine do
   @rebuilt_header_tags ["8", "9", "35", "34", "49", "50", "52", "56", "57", "10", "43", "122"]
 
   defstruct [
-    :connection_id,
-    :session_name,
-    :process_name,
+    :config,
     :socket,
     :transport,
-    :sender_comp_id,
-    :target_comp_id,
-    :sender_sub_id,
-    :target_sub_id,
-    :spec_name,
-    :spec_modules,
-    :message_store,
     :store,
     :session_store,
     :session_store_handle,
     :liveness_timer,
     :dispatch,
     :sequence,
-    fix_version: "FIX.4.4",
-    session_store_opts: [],
+    :milestones,
+    :rejected_message_types,
     buffer: <<>>,
-    sequence_recovery: false,
-    validate_checksum: false,
-    validate_inbound: false,
-    max_latency: 120,
-    heartbeat_interval: 30,
     last_sent: 0,
     last_received: 0,
     test_request_pending: nil,
     logged_in: false,
-    milestones: nil,
     pending_sends: [],
     logon_sends: %{},
-    monitors: %{},
-    rejected_message_types: nil
+    monitors: %{}
   ]
 
   @type t :: %__MODULE__{}
@@ -111,7 +96,7 @@ defmodule FixAlchemy.Engine do
     * `:spec_modules` - the generated dictionary, as `FixAlchemy.Parser.init/1`
       returns it (required)
     * `:connection_id`, `:session_name` - naming for status, logs and delivery
-    * `:fix_version` - BeginString, default `"FIX.4.4"`
+    * `:fix_version` - BeginString; defaults to the one the dictionary declares
     * `:heartbeat_interval` - seconds, default 30
     * `:sequence_recovery` - hold gaps and answer resends, default `false`
     * `:validate_inbound` - check every inbound message, default `false`
@@ -125,25 +110,9 @@ defmodule FixAlchemy.Engine do
     message_store = Keyword.get(opts, :message_store, MessageStore.Memory)
 
     %__MODULE__{
-      connection_id: Keyword.get(opts, :connection_id),
-      session_name: Keyword.get(opts, :session_name, :trading),
-      process_name: Keyword.get(opts, :process_name, ""),
-      sender_comp_id: Keyword.fetch!(opts, :sender_comp_id),
-      target_comp_id: Keyword.fetch!(opts, :target_comp_id),
-      sender_sub_id: Keyword.get(opts, :sender_sub_id),
-      target_sub_id: Keyword.get(opts, :target_sub_id),
-      spec_name: Keyword.get(opts, :spec_name),
-      spec_modules: Keyword.fetch!(opts, :spec_modules),
-      fix_version: begin_string(opts),
-      heartbeat_interval: Keyword.get(opts, :heartbeat_interval) || 30,
-      sequence_recovery: Keyword.get(opts, :sequence_recovery, false),
-      validate_inbound: Keyword.get(opts, :validate_inbound, false),
-      validate_checksum: Keyword.get(opts, :validate_checksum, false),
-      max_latency: Keyword.get(opts, :max_latency) || 120,
-      message_store: message_store,
+      config: Session.new(opts),
       store: message_store.new(Keyword.get(opts, :message_store_opts, [])),
       session_store: Keyword.get(opts, :session_store),
-      session_store_opts: Keyword.get(opts, :session_store_opts, []),
       dispatch: Dispatch.new(Keyword.get(opts, :routing_keys, %{})),
       sequence: Sequence.new(),
       milestones: MapSet.new(),
@@ -216,7 +185,10 @@ defmodule FixAlchemy.Engine do
     {buffer, messages} = Parser.parse(engine.buffer <> data)
     messages = drop_invalid_checksums(messages, engine)
 
-    Enum.each(messages, &MessageLog.record(engine.connection_id, :in, &1, engine.session_name))
+    Enum.each(
+      messages,
+      &MessageLog.record(engine.config.connection_id, :in, &1, engine.config.session_name)
+    )
 
     {engine, actions} =
       Enum.reduce(messages, {%{engine | buffer: buffer}, []}, &handle_inbound/2)
@@ -235,14 +207,17 @@ defmodule FixAlchemy.Engine do
   """
   @spec send_message(t(), binary(), [{pos_integer() | atom(), term()}]) :: t()
   def send_message(%__MODULE__{socket: nil} = engine, msg_type, _fields) do
-    Logger.warning("Not connected, dropping outbound #{msg_type}", source: engine.process_name)
+    Logger.warning("Not connected, dropping outbound #{msg_type}",
+      source: engine.config.process_name
+    )
+
     engine
   end
 
   def send_message(engine, msg_type, fields) do
     if MapSet.member?(engine.rejected_message_types, msg_type) do
       Logger.debug("Skipping send of #{msg_type} - message type rejected by counterparty",
-        source: engine.process_name
+        source: engine.config.process_name
       )
 
       engine
@@ -263,7 +238,7 @@ defmodule FixAlchemy.Engine do
 
   def check_liveness(engine) do
     now = now_ms()
-    interval_ms = engine.heartbeat_interval * 1_000
+    interval_ms = engine.config.heartbeat_interval * 1_000
 
     engine =
       if now - engine.last_sent >= interval_ms do
@@ -275,7 +250,7 @@ defmodule FixAlchemy.Engine do
     cond do
       engine.test_request_pending && now - engine.test_request_pending >= interval_ms ->
         Logger.error("No response to TestRequest, connection considered dead",
-          source: engine.process_name
+          source: engine.config.process_name
         )
 
         {engine, [{:disconnect, :heartbeat_timeout}]}
@@ -451,9 +426,9 @@ defmodule FixAlchemy.Engine do
   def resume(%__MODULE__{session_store: nil} = engine), do: engine
 
   def resume(engine) do
-    key = {engine.fix_version, engine.sender_comp_id, engine.target_comp_id}
+    key = {engine.config.fix_version, engine.config.sender_comp_id, engine.config.target_comp_id}
 
-    case engine.session_store.open(key, engine.session_store_opts) do
+    case engine.session_store.open(key, engine.config.session_store_opts) do
       {:ok, handle} ->
         %{next_outbound: next_outbound, expected_inbound: expected_inbound} =
           engine.session_store.load(handle)
@@ -468,7 +443,7 @@ defmodule FixAlchemy.Engine do
 
       {:error, reason} ->
         Logger.error("Session store could not be opened: #{inspect(reason)}",
-          source: engine.process_name
+          source: engine.config.process_name
         )
 
         %{engine | session_store: nil}
@@ -489,7 +464,7 @@ defmodule FixAlchemy.Engine do
   def reset_sequence(engine) do
     reset_session_store(engine)
 
-    %{engine | sequence: Sequence.new(), store: engine.message_store.reset(engine.store)}
+    %{engine | sequence: Sequence.new(), store: engine.config.message_store.reset(engine.store)}
   end
 
   defp reset_session_store(%__MODULE__{session_store_handle: nil}), do: :ok
@@ -523,7 +498,7 @@ defmodule FixAlchemy.Engine do
   end
 
   defp inspect_inbound(
-         %__MODULE__{validate_inbound: false, sequence_recovery: false} = engine,
+         %__MODULE__{config: %{validate_inbound: false, sequence_recovery: false}} = engine,
          msg_type,
          raw,
          actions
@@ -541,11 +516,15 @@ defmodule FixAlchemy.Engine do
     end
   end
 
-  defp validate(%__MODULE__{validate_inbound: false}, _msg_type, _fields), do: :ok
-  defp validate(engine, msg_type, fields), do: Validation.validate(engine, msg_type, fields)
+  defp validate(%__MODULE__{config: %{validate_inbound: false}}, _msg_type, _fields), do: :ok
+
+  defp validate(engine, msg_type, fields),
+    do: Validation.validate(engine.config, msg_type, fields)
 
   defp reject_inbound(engine, msg_type, fields, problem, actions) do
-    Logger.warning("Rejecting inbound #{msg_type}: #{problem.text}", source: engine.process_name)
+    Logger.warning("Rejecting inbound #{msg_type}: #{problem.text}",
+      source: engine.config.process_name
+    )
 
     engine =
       engine
@@ -566,13 +545,16 @@ defmodule FixAlchemy.Engine do
   end
 
   defp fatal_logout(engine, text, actions) do
-    Logger.error("Ending session: #{text}", source: engine.process_name)
+    Logger.error("Ending session: #{text}", source: engine.config.process_name)
     engine = send_message(engine, "5", [{58, text}])
     {engine, [{:disconnect, {:protocol_error, text}} | actions]}
   end
 
-  defp consume_inbound_sequence(%__MODULE__{sequence_recovery: false} = engine, _fields),
-    do: engine
+  defp consume_inbound_sequence(
+         %__MODULE__{config: %{sequence_recovery: false}} = engine,
+         _fields
+       ),
+       do: engine
 
   defp consume_inbound_sequence(engine, fields) do
     expected = Sequence.expected_inbound(engine.sequence)
@@ -584,7 +566,7 @@ defmodule FixAlchemy.Engine do
   end
 
   defp check_sequence(
-         %__MODULE__{sequence_recovery: false} = engine,
+         %__MODULE__{config: %{sequence_recovery: false}} = engine,
          msg_type,
          raw,
          _fields,
@@ -600,7 +582,7 @@ defmodule FixAlchemy.Engine do
 
       new_seq ->
         Logger.info("SequenceReset received, expecting inbound #{new_seq}",
-          source: engine.process_name
+          source: engine.config.process_name
         )
 
         release_queued({expect_inbound(engine, new_seq), actions})
@@ -623,13 +605,16 @@ defmodule FixAlchemy.Engine do
         {%{engine | sequence: sequence}, actions}
 
       {:ignore, sequence} ->
-        Logger.debug("Ignoring duplicate message with seq #{seq}", source: engine.process_name)
+        Logger.debug("Ignoring duplicate message with seq #{seq}",
+          source: engine.config.process_name
+        )
+
         {%{engine | sequence: sequence}, actions}
 
       {:gap, begin_seq, end_seq, sequence} ->
         Logger.warning(
           "Inbound sequence gap: expected #{begin_seq}, received #{seq}. Requesting resend.",
-          source: engine.process_name
+          source: engine.config.process_name
         )
 
         engine =
@@ -640,7 +625,7 @@ defmodule FixAlchemy.Engine do
 
       {:too_low, expected, sequence} ->
         text = "MsgSeqNum too low, expecting #{expected} but received #{seq}"
-        Logger.error(text, source: engine.process_name)
+        Logger.error(text, source: engine.config.process_name)
 
         engine =
           %{engine | sequence: sequence}
@@ -683,7 +668,7 @@ defmodule FixAlchemy.Engine do
     {send_message(engine, "0", echo), actions}
   end
 
-  defp session_layer(%__MODULE__{sequence_recovery: true} = engine, "2", raw, actions) do
+  defp session_layer(%__MODULE__{config: %{sequence_recovery: true}} = engine, "2", raw, actions) do
     fields = Parser.split_fields(raw)
     begin_seq = int_value(fields, "7") || 1
     last_sent = Sequence.peek_outbound(engine.sequence) - 1
@@ -695,7 +680,10 @@ defmodule FixAlchemy.Engine do
         requested -> min(requested, last_sent)
       end
 
-    Logger.info("ResendRequest received for #{begin_seq}-#{end_seq}", source: engine.process_name)
+    Logger.info("ResendRequest received for #{begin_seq}-#{end_seq}",
+      source: engine.config.process_name
+    )
+
     {replay_range(engine, begin_seq, end_seq), actions}
   end
 
@@ -707,12 +695,12 @@ defmodule FixAlchemy.Engine do
     Logger.error(
       "Message rejected by counterparty: type=#{ref_msg_type}, seq=#{value(fields, "45")}, " <>
         "reason=#{value(fields, "58")} (code: #{reason})",
-      source: engine.process_name
+      source: engine.config.process_name
     )
 
     if reason == "11" and ref_msg_type do
       Logger.warning("Message type #{ref_msg_type} not supported, will not retry",
-        source: engine.process_name
+        source: engine.config.process_name
       )
 
       {%{
@@ -733,8 +721,8 @@ defmodule FixAlchemy.Engine do
       recipients = Dispatch.recipients(engine.dispatch, msg_type, values)
 
       meta = %{
-        connection_id: engine.connection_id,
-        session_name: engine.session_name,
+        connection_id: engine.config.connection_id,
+        session_name: engine.config.session_name,
         client: self(),
         fields: fields
       }
@@ -766,7 +754,8 @@ defmodule FixAlchemy.Engine do
     end)
   end
 
-  defp drop_invalid_checksums(messages, %__MODULE__{validate_checksum: false}), do: messages
+  defp drop_invalid_checksums(messages, %__MODULE__{config: %{validate_checksum: false}}),
+    do: messages
 
   defp drop_invalid_checksums(messages, engine) do
     Enum.filter(messages, fn message ->
@@ -774,7 +763,7 @@ defmodule FixAlchemy.Engine do
         true
       else
         Logger.error("Dropping message with invalid checksum: #{inspect(message)}",
-          source: engine.process_name
+          source: engine.config.process_name
         )
 
         false
@@ -784,7 +773,7 @@ defmodule FixAlchemy.Engine do
 
   defp resolve_fields(engine, msg_type, fields) do
     if Enum.any?(fields, fn {tag, _value} -> is_atom(tag) end) do
-      [fields_module, _groups_module, messages_module | _rest] = engine.spec_modules
+      [fields_module, _groups_module, messages_module | _rest] = engine.config.spec_modules
       resolved = Enum.flat_map(fields, &resolve_field(&1, fields_module, msg_type, engine))
       warn_missing_required(engine, messages_module, msg_type, resolved)
       resolved
@@ -797,7 +786,7 @@ defmodule FixAlchemy.Engine do
     case fields_module.name_to_tag(name) do
       nil ->
         Logger.error("Unknown field #{inspect(name)} for #{msg_type}, dropping",
-          source: engine.process_name
+          source: engine.config.process_name
         )
 
         []
@@ -819,63 +808,47 @@ defmodule FixAlchemy.Engine do
 
       missing ->
         Logger.error("Outbound #{msg_type} missing spec-required tags #{inspect(missing)}",
-          source: engine.process_name
+          source: engine.config.process_name
         )
     end
   end
 
   defp present_value?(value), do: not (is_nil(value) or value == "")
 
-  defp begin_string(opts) do
-    case Keyword.get(opts, :fix_version) do
-      configured when is_binary(configured) and configured != "" -> configured
-      _from_dictionary -> opts |> Keyword.fetch!(:spec_modules) |> dictionary_begin_string()
-    end
-  end
-
-  defp dictionary_begin_string(spec_modules) do
-    spec_modules
-    |> Enum.find(&function_exported?(&1, :begin_string, 0))
-    |> case do
-      nil -> "FIX.4.4"
-      meta_module -> meta_module.begin_string()
-    end
-  end
-
   defp emit(engine, msg_type, fields, seq) do
     msg =
       ([
          {35, msg_type},
          {34, seq},
-         {49, engine.sender_comp_id},
-         {50, engine.sender_sub_id},
+         {49, engine.config.sender_comp_id},
+         {50, engine.config.sender_sub_id},
          {52, timestamp()},
-         {56, engine.target_comp_id},
-         {57, engine.target_sub_id}
+         {56, engine.config.target_comp_id},
+         {57, engine.config.target_sub_id}
        ] ++ fields)
       |> Enum.reject(fn {_tag, value} -> is_nil(value) or value == "" end)
-      |> Enum.map(fn {tag, value} -> "#{tag}=#{value}" end)
-      |> Enum.join(<<1>>)
+      |> Enum.map_join(<<1>>, fn {tag, value} -> "#{tag}=#{value}" end)
 
     msg = <<1>> <> msg
     length = byte_size(msg)
-    msg = "8=#{engine.fix_version}" <> <<1>> <> "9=#{length}" <> msg <> <<1>>
+    msg = "8=#{engine.config.fix_version}" <> <<1>> <> "9=#{length}" <> msg <> <<1>>
 
     checksum = Parser.calculate_checksum(msg)
     full_msg = msg <> "10=#{checksum}" <> <<1>>
 
     Transport.send(engine.transport, engine.socket, full_msg)
-    MessageLog.record(engine.connection_id, :out, full_msg, engine.session_name)
+    MessageLog.record(engine.config.connection_id, :out, full_msg, engine.config.session_name)
 
     engine
     |> store_sent(seq, full_msg)
     |> Map.put(:last_sent, now_ms())
   end
 
-  defp store_sent(%__MODULE__{sequence_recovery: false} = engine, _seq, _message), do: engine
+  defp store_sent(%__MODULE__{config: %{sequence_recovery: false}} = engine, _seq, _message),
+    do: engine
 
   defp store_sent(engine, seq, message) do
-    %{engine | store: engine.message_store.put(engine.store, seq, message)}
+    %{engine | store: engine.config.message_store.put(engine.store, seq, message)}
   end
 
   defp replay_range(engine, begin_seq, end_seq) when begin_seq > end_seq, do: engine
@@ -883,7 +856,7 @@ defmodule FixAlchemy.Engine do
   defp replay_range(engine, begin_seq, end_seq) do
     replayable =
       engine.store
-      |> engine.message_store.fetch_range(begin_seq, end_seq)
+      |> engine.config.message_store.fetch_range(begin_seq, end_seq)
       |> Enum.reject(fn {_seq, message} ->
         Parser.extract_msg_type(message) in @admin_msg_types
       end)
@@ -918,7 +891,7 @@ defmodule FixAlchemy.Engine do
   end
 
   defp next_liveness_deadline(engine) do
-    interval_ms = engine.heartbeat_interval * 1_000
+    interval_ms = engine.config.heartbeat_interval * 1_000
     send_deadline = engine.last_sent + interval_ms
 
     receive_deadline =

@@ -138,7 +138,7 @@ defmodule FixAlchemy.Generator do
 
   defp compile_cached(entry, cache_key) do
     compiled = Enum.flat_map(entry.files, &Code.compile_file/1)
-    if entry[:beam_dir], do: store_beams(compiled, entry.beam_dir)
+    if Map.has_key?(entry, :beam_dir), do: store_beams(compiled, entry.beam_dir)
 
     refreshed = %{entry | md5s: Enum.map(entry.modules, & &1.module_info(:md5))}
     update_cache(cache_key, refreshed)
@@ -299,25 +299,22 @@ defmodule FixAlchemy.Generator do
   defp generate_fields_module(module_name, spec_data) do
     tag_to_name_clauses =
       spec_data.fields
-      |> Enum.map(fn {tag, %{name: name}} ->
+      |> Enum.map_join("\n", fn {tag, %{name: name}} ->
         atom_name = name |> Macro.underscore()
         "  def tag_to_name(\"#{tag}\"), do: :#{atom_name}"
       end)
-      |> Enum.join("\n")
 
     name_to_tag_clauses =
       spec_data.fields
-      |> Enum.map(fn {tag, %{name: name}} ->
+      |> Enum.map_join("\n", fn {tag, %{name: name}} ->
         atom_name = name |> Macro.underscore()
         "  def name_to_tag(:#{atom_name}), do: \"#{tag}\""
       end)
-      |> Enum.join("\n")
 
     data_tag_clauses =
       spec_data.fields
       |> Enum.filter(fn {_tag, field} -> data_type?(field) end)
-      |> Enum.map(fn {tag, _field} -> "  def data_tag?(\"#{tag}\"), do: true" end)
-      |> Enum.join("\n")
+      |> Enum.map_join("\n", fn {tag, _field} -> "  def data_tag?(\"#{tag}\"), do: true" end)
 
     """
     defmodule #{inspect(module_name)} do
@@ -343,10 +340,9 @@ defmodule FixAlchemy.Generator do
   defp field_values_clauses(spec_data) do
     spec_data.fields
     |> Enum.filter(fn {_tag, %{enums: enums}} -> enums != [] end)
-    |> Enum.map(fn {tag, %{enums: enums}} ->
+    |> Enum.map_join("\n", fn {tag, %{enums: enums}} ->
       "  def field_values(\"#{tag}\"), do: #{inspect(enums, limit: :infinity)}"
     end)
-    |> Enum.join("\n")
   end
 
   defp data_type?(%{type: type}), do: type in ["DATA", "XMLDATA"]
@@ -357,10 +353,9 @@ defmodule FixAlchemy.Generator do
     group_parsers =
       all_group_specs
       |> Enum.sort_by(fn {name, _} -> name end)
-      |> Enum.map(fn {group_name, group_structure} ->
+      |> Enum.map_join("\n\n", fn {group_name, group_structure} ->
         generate_group_parser(group_name, group_structure, spec_data)
       end)
-      |> Enum.join("\n\n")
 
     """
     defmodule #{inspect(module_name)} do
@@ -477,7 +472,7 @@ defmodule FixAlchemy.Generator do
   defp field_atom(name), do: name |> Macro.underscore() |> String.to_atom()
 
   defp inspect_atom_set(atoms) do
-    inner = atoms |> Enum.map(&inspect/1) |> Enum.join(", ")
+    inner = Enum.map_join(atoms, ", ", &inspect/1)
     "[#{inner}]"
   end
 
@@ -486,13 +481,12 @@ defmodule FixAlchemy.Generator do
   defp inspect_nested_specs(specs) do
     inner =
       specs
-      |> Enum.map(fn {count_field, delimiter, field_atoms, deep_nested} ->
+      |> Enum.map_join(", ", fn {count_field, delimiter, field_atoms, deep_nested} ->
         fields_set = inspect_atom_set(field_atoms)
         nested_code = inspect_nested_specs(deep_nested)
 
         "{#{inspect(count_field)}, %{delimiter: #{inspect(delimiter)}, fields: MapSet.new(#{fields_set}), nested: #{nested_code}}}"
       end)
-      |> Enum.join(", ")
 
     "[#{inner}]"
   end
@@ -507,11 +501,10 @@ defmodule FixAlchemy.Generator do
 
     parse_dispatchers =
       message_data
-      |> Enum.map(fn {code, name, _structure} ->
+      |> Enum.map_join("\n", fn {code, name, _structure} ->
         func_name = name |> Macro.underscore()
         "  def parse(\"#{code}\", fields), do: parse_#{func_name}(fields)"
       end)
-      |> Enum.join("\n")
 
     data_field_names =
       spec_data.fields
@@ -524,17 +517,15 @@ defmodule FixAlchemy.Generator do
       |> Enum.filter(fn {_code, _name, structure} ->
         structure_has_data_field?(structure, data_field_names, spec_data)
       end)
-      |> Enum.map(fn {code, _name, _structure} ->
+      |> Enum.map_join("\n", fn {code, _name, _structure} ->
         "  def has_data_fields?(\"#{code}\"), do: true"
       end)
-      |> Enum.join("\n")
 
     message_parsers =
       message_data
-      |> Enum.map(fn {_code, name, structure} ->
+      |> Enum.map_join("\n\n", fn {_code, name, structure} ->
         generate_message_parser_impl(name, structure, groups_module, spec_data)
       end)
-      |> Enum.join("\n\n")
 
     """
     defmodule #{inspect(module_name)} do
@@ -565,11 +556,10 @@ defmodule FixAlchemy.Generator do
     name_to_tag = Map.new(spec_data.fields, fn {tag, %{name: name}} -> {name, to_string(tag)} end)
 
     message_data
-    |> Enum.map(fn {code, _name, structure} ->
+    |> Enum.map_join("\n", fn {code, _name, structure} ->
       tags = required_field_tags(structure, spec_data, name_to_tag)
       "  def required_fields(\"#{code}\"), do: #{inspect(tags)}"
     end)
-    |> Enum.join("\n")
   end
 
   defp valid_fields_table(message_data, spec_data) do
@@ -578,11 +568,10 @@ defmodule FixAlchemy.Generator do
 
     entries =
       message_data
-      |> Enum.map(fn {code, _name, structure} ->
+      |> Enum.map_join(",\n", fn {code, _name, structure} ->
         tags = Enum.uniq(header_tags ++ valid_field_tags(structure, spec_data, name_to_tag))
         "    \"#{code}\" => MapSet.new(#{inspect(tags, limit: :infinity)})"
       end)
-      |> Enum.join(",\n")
 
     """
       @valid_fields %{
@@ -640,8 +629,9 @@ defmodule FixAlchemy.Generator do
 
   defp defined_clauses(message_data) do
     message_data
-    |> Enum.map(fn {code, _name, _structure} -> "  def defined?(\"#{code}\"), do: true" end)
-    |> Enum.join("\n")
+    |> Enum.map_join("\n", fn {code, _name, _structure} ->
+      "  def defined?(\"#{code}\"), do: true"
+    end)
   end
 
   defp structure_has_data_field?(structure, data_field_names, spec_data) do

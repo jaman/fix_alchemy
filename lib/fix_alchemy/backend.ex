@@ -87,50 +87,8 @@ defmodule FixAlchemy.Backend do
   @spec connect(module(), binary(), keyword()) :: {:ok, pid()} | {:error, term()}
   def connect(impl, connection_id, config) do
     case configured_sessions(config) do
-      [] ->
-        {:error, :no_session_configured}
-
-      sessions ->
-        FixAlchemy.SessionStatus.clear(connection_id)
-
-        if Keyword.get(config, :message_log, false) do
-          FixAlchemy.MessageLog.enable(connection_id)
-        end
-
-        base_opts = build_base_opts(impl, connection_id, config)
-
-        results =
-          Enum.map(sessions, fn session ->
-            FixAlchemy.SessionStatus.put(connection_id, session.name, :connecting)
-
-            {session,
-             start_session(
-               {connection_id, session.name},
-               SessionConfig.session_opts(session, base_opts)
-             )}
-          end)
-
-        for {session, {:error, reason}} <- results do
-          FixAlchemy.SessionStatus.mark_down(connection_id, session.name, reason)
-        end
-
-        started = for {session, {:ok, pid}} <- results, do: {session, pid}
-
-        case started do
-          [] ->
-            {:error,
-             {:all_sessions_failed,
-              for({session, {:error, reason}} <- results, do: {session.name, reason})}}
-
-          [{_session, first_pid} | _rest] ->
-            if Enum.any?(started, fn {session, _pid} ->
-                 SessionConfig.serves?(session, :trading)
-               end) do
-              impl.start_extras(connection_id, config)
-            end
-
-            {:ok, first_pid}
-        end
+      [] -> {:error, :no_session_configured}
+      sessions -> connect_sessions(impl, connection_id, config, sessions)
     end
   end
 
@@ -519,30 +477,83 @@ defmodule FixAlchemy.Backend do
       path = Keyword.get(opts, config_field)
       opts |> Keyword.delete(config_field) |> Keyword.put(option, path)
     else
-      case Application.get_env(:fix_alchemy, option) do
-        nil -> opts
-        path -> Keyword.put(opts, option, path)
-      end
+      opts
     end
   end
 
   defp pubsub_module, do: FixAlchemy.PubSub.server()
 
+  defp connect_sessions(impl, connection_id, config, sessions) do
+    FixAlchemy.SessionStatus.clear(connection_id)
+    enable_message_log(connection_id, config)
+
+    results = start_sessions(impl, connection_id, config, sessions)
+    mark_failed(connection_id, results)
+
+    case for {session, {:ok, pid}} <- results, do: {session, pid} do
+      [] -> {:error, {:all_sessions_failed, failures(results)}}
+      started -> started_connection(impl, connection_id, config, started)
+    end
+  end
+
+  defp enable_message_log(connection_id, config) do
+    if Keyword.get(config, :message_log, false) do
+      FixAlchemy.MessageLog.enable(connection_id)
+    end
+
+    :ok
+  end
+
+  defp start_sessions(impl, connection_id, config, sessions) do
+    base_opts = build_base_opts(impl, connection_id, config)
+
+    Enum.map(sessions, fn session ->
+      FixAlchemy.SessionStatus.put(connection_id, session.name, :connecting)
+
+      opts = SessionConfig.session_opts(session, base_opts)
+      {session, start_session({connection_id, session.name}, opts)}
+    end)
+  end
+
+  defp mark_failed(connection_id, results) do
+    for {session, {:error, reason}} <- results do
+      FixAlchemy.SessionStatus.mark_down(connection_id, session.name, reason)
+    end
+
+    :ok
+  end
+
+  defp failures(results),
+    do: for({session, {:error, reason}} <- results, do: {session.name, reason})
+
+  defp started_connection(impl, connection_id, config, [{_session, first_pid} | _rest] = started) do
+    if Enum.any?(started, fn {session, _pid} -> SessionConfig.serves?(session, :trading) end) do
+      impl.start_extras(connection_id, config)
+    end
+
+    {:ok, first_pid}
+  end
+
   defp start_session(registry_key, opts) do
     case Registry.lookup(FixAlchemy.Registry, registry_key) do
-      [{pid, _}] when is_pid(pid) ->
-        {:ok, pid}
+      [{pid, _}] when is_pid(pid) -> {:ok, pid}
+      [] -> start_session_supervisor(registry_key, opts)
+    end
+  end
 
-      [] ->
-        child_spec = {FixAlchemy.SessionSupervisor, opts}
+  defp start_session_supervisor(registry_key, opts) do
+    child_spec = {FixAlchemy.SessionSupervisor, opts}
 
-        with {:ok, _supervisor} <-
-               DynamicSupervisor.start_child(FixAlchemy.ClientSupervisor, child_spec) do
-          case Registry.lookup(FixAlchemy.Registry, registry_key) do
-            [{pid, _}] -> {:ok, pid}
-            [] -> {:error, :client_not_started}
-          end
-        end
+    with {:ok, _supervisor} <-
+           DynamicSupervisor.start_child(FixAlchemy.ClientSupervisor, child_spec) do
+      registered_client(registry_key)
+    end
+  end
+
+  defp registered_client(registry_key) do
+    case Registry.lookup(FixAlchemy.Registry, registry_key) do
+      [{pid, _}] -> {:ok, pid}
+      [] -> {:error, :client_not_started}
     end
   end
 

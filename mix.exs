@@ -1,7 +1,7 @@
 defmodule FixAlchemy.MixProject do
   use Mix.Project
 
-  @version "0.2.5"
+  @version "0.3.0"
   @source_url "https://github.com/jaman/fix_alchemy"
 
   def project do
@@ -34,6 +34,7 @@ defmodule FixAlchemy.MixProject do
   defp deps do
     [
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:plumb, "~> 0.2", only: :dev, runtime: false}
     ]
   end

@@ -39,6 +39,8 @@ defmodule FixAlchemy.EngineTest do
     {:ok, engine: engine, peer: peer}
   end
 
+  defp configure(engine, opts), do: %{engine | config: struct!(engine.config, opts)}
+
   defp inbound(msg_type, fields) do
     body =
       [
@@ -49,8 +51,7 @@ defmodule FixAlchemy.EngineTest do
         {"52", stamp()}
       ]
       |> then(&override(&1, fields))
-      |> Enum.map(fn {tag, value} -> "#{tag}=#{value}" end)
-      |> Enum.join(@soh)
+      |> Enum.map_join(@soh, fn {tag, value} -> "#{tag}=#{value}" end)
 
     body = @soh <> body <> @soh
     framed = "8=FIX.4.4" <> @soh <> "9=#{byte_size(body) - 1}" <> body
@@ -184,7 +185,7 @@ defmodule FixAlchemy.EngineTest do
 
   describe "sequence recovery" do
     setup %{engine: engine} do
-      {:ok, engine: %{engine | sequence_recovery: true}}
+      {:ok, engine: configure(engine, sequence_recovery: true)}
     end
 
     test "requests a resend when a message arrives ahead of the expected number", %{
@@ -253,7 +254,7 @@ defmodule FixAlchemy.EngineTest do
 
   describe "inbound validation" do
     setup %{engine: engine} do
-      {:ok, engine: %{engine | validate_inbound: true}}
+      {:ok, engine: configure(engine, validate_inbound: true)}
     end
 
     test "rejects a message from an unexpected counterparty and asks to disconnect", %{
@@ -291,7 +292,7 @@ defmodule FixAlchemy.EngineTest do
     end
 
     test "keeps the inbound sequence contiguous across a rejected message", %{engine: engine} do
-      engine = %{engine | sequence_recovery: true}
+      engine = configure(engine, sequence_recovery: true)
 
       {engine, _actions} = Engine.receive_data(engine, inbound("W", [{"34", "1"}, {"9999", "x"}]))
 
@@ -312,7 +313,7 @@ defmodule FixAlchemy.EngineTest do
       engine: engine,
       peer: peer
     } do
-      engine = %{engine | heartbeat_interval: 1, last_sent: 0, last_received: now_ms()}
+      engine = %{configure(engine, heartbeat_interval: 1) | last_sent: 0, last_received: now_ms()}
       {_engine, actions} = Engine.check_liveness(engine)
 
       assert actions == []
@@ -324,7 +325,7 @@ defmodule FixAlchemy.EngineTest do
       engine: engine,
       peer: peer
     } do
-      engine = %{engine | heartbeat_interval: 1, last_sent: now_ms(), last_received: 0}
+      engine = %{configure(engine, heartbeat_interval: 1) | last_sent: now_ms(), last_received: 0}
       {engine, actions} = Engine.check_liveness(engine)
 
       assert actions == []
@@ -335,9 +336,8 @@ defmodule FixAlchemy.EngineTest do
 
     test "asks to disconnect when a TestRequest goes unanswered", %{engine: engine} do
       engine = %{
-        engine
-        | heartbeat_interval: 1,
-          last_sent: now_ms(),
+        configure(engine, heartbeat_interval: 1)
+        | last_sent: now_ms(),
           last_received: 0,
           test_request_pending: 0
       }

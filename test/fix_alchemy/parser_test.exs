@@ -13,8 +13,7 @@ defmodule FixAlchemy.ParserTest do
   defp build_fix_message(msg_type, fields, begin_string \\ "FIX.4.4") do
     body =
       ([{"35", msg_type}] ++ fields)
-      |> Enum.map(fn {tag, value} -> "#{tag}=#{value}" end)
-      |> Enum.join(<<1>>)
+      |> Enum.map_join(<<1>>, fn {tag, value} -> "#{tag}=#{value}" end)
 
     body = body <> <<1>>
     body_length = byte_size(body)

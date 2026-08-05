@@ -43,7 +43,7 @@ defmodule FixAlchemy.SpecParserTest do
 
       assert %{name: "MsgType", type: "STRING", enums: enums} = spec.fields["35"]
       assert is_list(enums)
-      assert length(enums) > 0
+      assert enums != []
 
       assert map_size(spec.fields) > 900
     end

@@ -231,6 +231,9 @@ defmodule FixAlchemy.Engine.Validation do
     end
   end
 
-  defp fields_module(%{spec_modules: [fields_module, _groups, _messages | _rest]}), do: fields_module
-  defp messages_module(%{spec_modules: [_fields, _groups, messages_module | _rest]}), do: messages_module
+  defp fields_module(%{spec_modules: [fields_module, _groups, _messages | _rest]}),
+    do: fields_module
+
+  defp messages_module(%{spec_modules: [_fields, _groups, messages_module | _rest]}),
+    do: messages_module
 end

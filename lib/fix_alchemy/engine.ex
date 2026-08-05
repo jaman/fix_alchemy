@@ -54,7 +54,7 @@ defmodule FixAlchemy.Engine do
   alias FixAlchemy.Transport
 
   @admin_msg_types ["0", "1", "2", "3", "4", "5", "A"]
-  @rebuilt_header_tags ["8", "9", "35", "34", "49", "52", "56", "57", "10", "43", "122"]
+  @rebuilt_header_tags ["8", "9", "35", "34", "49", "50", "52", "56", "57", "10", "43", "122"]
 
   defstruct [
     :connection_id,
@@ -64,6 +64,7 @@ defmodule FixAlchemy.Engine do
     :transport,
     :sender_comp_id,
     :target_comp_id,
+    :sender_sub_id,
     :target_sub_id,
     :spec_name,
     :spec_modules,
@@ -106,6 +107,7 @@ defmodule FixAlchemy.Engine do
   ## Options
 
     * `:sender_comp_id`, `:target_comp_id` - this session's identity (required)
+    * `:sender_sub_id`, `:target_sub_id` - SubIDs (50, 57), sent when set
     * `:spec_modules` - the generated dictionary, as `FixAlchemy.Parser.init/1`
       returns it (required)
     * `:connection_id`, `:session_name` - naming for status, logs and delivery
@@ -128,6 +130,7 @@ defmodule FixAlchemy.Engine do
       process_name: Keyword.get(opts, :process_name, ""),
       sender_comp_id: Keyword.fetch!(opts, :sender_comp_id),
       target_comp_id: Keyword.fetch!(opts, :target_comp_id),
+      sender_sub_id: Keyword.get(opts, :sender_sub_id),
       target_sub_id: Keyword.get(opts, :target_sub_id),
       spec_name: Keyword.get(opts, :spec_name),
       spec_modules: Keyword.fetch!(opts, :spec_modules),
@@ -829,6 +832,7 @@ defmodule FixAlchemy.Engine do
          {35, msg_type},
          {34, seq},
          {49, engine.sender_comp_id},
+         {50, engine.sender_sub_id},
          {52, timestamp()},
          {56, engine.target_comp_id},
          {57, engine.target_sub_id}

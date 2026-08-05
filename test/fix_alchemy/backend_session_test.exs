@@ -139,6 +139,91 @@ defmodule FixAlchemy.BackendSessionTest do
     end
   end
 
+  describe "accounts" do
+    defp report_account(server, account) do
+      FakeFixServer.send_raw(
+        server,
+        FakeFixServer.build("8", [
+          {"1", account},
+          {"11", "ORD_#{account}"},
+          {"37", "SRV_#{account}"},
+          {"39", "2"},
+          {"150", "F"},
+          {"151", "0"},
+          {"14", "1000"},
+          {"55", "EUR/USD"},
+          {"54", "1"}
+        ])
+      )
+    end
+
+    test "the configured account stands in until the venue names one", ctx do
+      start_session(ctx.opts)
+      complete_logon(ctx.server)
+
+      assert FixAlchemy.TradingBackend.list_accounts(ctx.connection_id) == {:ok, ["ACC1"]}
+      assert FixAlchemy.TradingBackend.get_active_account(ctx.connection_id) == {:ok, "ACC1"}
+    end
+
+    test "the accounts the venue names replace it", ctx do
+      start_session(ctx.opts)
+      complete_logon(ctx.server)
+
+      report_account(ctx.server, "ACC_A")
+      report_account(ctx.server, "ACC_B")
+
+      eventually(fn ->
+        FixAlchemy.TradingBackend.list_accounts(ctx.connection_id) == {:ok, ["ACC_A", "ACC_B"]}
+      end)
+
+      assert FixAlchemy.TradingBackend.get_active_account(ctx.connection_id) == {:ok, "ACC_A"}
+
+      assert FixAlchemy.TradingBackend.set_active_account(ctx.connection_id, "ACC1") ==
+               {:error, :unknown_account}
+    end
+
+    test "the selected account is what subsequent orders carry", ctx do
+      start_session(ctx.opts)
+      complete_logon(ctx.server)
+      client = client_pid(ctx.connection_id)
+
+      report_account(ctx.server, "ACC_A")
+      report_account(ctx.server, "ACC_B")
+
+      eventually(fn ->
+        FixAlchemy.TradingBackend.list_accounts(ctx.connection_id) == {:ok, ["ACC_A", "ACC_B"]}
+      end)
+
+      assert FixAlchemy.TradingBackend.set_active_account(ctx.connection_id, "ACC_B") == :ok
+      assert FixAlchemy.TradingBackend.get_active_account(ctx.connection_id) == {:ok, "ACC_B"}
+
+      :ok = Trading.order(client, "EUR/USD", 1000, :buy)
+
+      order = await_message(&(Parser.extract_msg_type(&1) == "D"))
+      assert {"1", "ACC_B"} in Parser.split_fields(order)
+    end
+
+    test "an order naming its own account goes to that one", ctx do
+      start_session(ctx.opts)
+      complete_logon(ctx.server)
+      client = client_pid(ctx.connection_id)
+
+      report_account(ctx.server, "ACC_A")
+      report_account(ctx.server, "ACC_B")
+
+      eventually(fn ->
+        FixAlchemy.TradingBackend.list_accounts(ctx.connection_id) == {:ok, ["ACC_A", "ACC_B"]}
+      end)
+
+      assert FixAlchemy.TradingBackend.set_active_account(ctx.connection_id, "ACC_B") == :ok
+
+      :ok = Trading.order(client, "EUR/USD", 1000, :buy, account: "ACC_A")
+
+      order = await_message(&(Parser.extract_msg_type(&1) == "D"))
+      assert {"1", "ACC_A"} in Parser.split_fields(order)
+    end
+  end
+
   describe "order tracking" do
     test "tracks a working order from an ExecutionReport and drops it when filled", ctx do
       start_session(ctx.opts)

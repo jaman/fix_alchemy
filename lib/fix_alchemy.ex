@@ -42,7 +42,8 @@ defmodule FixAlchemy do
     * `:sender_comp_id` - Sender component ID (required)
     * `:target_comp_id` - Target component ID (required)
     * `:password` - FIX password (optional)
-    * `:target_sub_id` - Target sub ID (optional)
+    * `:sender_sub_id` - SenderSubID (50), sent when set
+    * `:target_sub_id` - TargetSubID (57), sent when set
     * `:fix_version` - FIX version string (default: "FIX.4.4")
     * `:heartbeat_interval` - Heartbeat interval in seconds (default: 30)
     * `:reset_seq_number` - Reset sequence on login (default: "Y")

@@ -92,8 +92,29 @@ defmodule FixAlchemy.ClientSessionTest do
       logon = await_message(&(Parser.extract_msg_type(&1) == "A"))
 
       refute String.contains?(logon, "57=")
+      refute String.contains?(logon, "50=")
       refute String.contains?(logon, "=" <> @soh)
       assert String.contains?(logon, "553=user")
+    end
+
+    test "carries the SubIDs on every message when they are set", ctx do
+      opts = Keyword.merge(ctx.opts, sender_sub_id: "TRADEDESK", target_sub_id: "VENUEDESK")
+
+      start_session(opts)
+      logon = await_message(&(Parser.extract_msg_type(&1) == "A"))
+      fields = Parser.split_fields(logon)
+
+      assert {"50", "TRADEDESK"} in fields
+      assert {"57", "VENUEDESK"} in fields
+
+      FakeFixServer.send_raw(ctx.server, FakeFixServer.build("1", [{"112", "PING"}]))
+
+      reply =
+        await_message(fn message ->
+          Parser.extract_msg_type(message) == "0" and String.contains?(message, "112=")
+        end)
+
+      assert {"50", "TRADEDESK"} in Parser.split_fields(reply)
     end
 
     test "logs on to a venue that has no username", ctx do

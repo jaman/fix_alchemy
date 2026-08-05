@@ -279,6 +279,54 @@ defmodule FixAlchemy.Backend do
     end)
   end
 
+  @doc """
+  The accounts the connection's trading session holds.
+
+  Accounts come from the venue: whatever it named on the messages the session
+  has received, in the order they were first seen. The `:account` a connection
+  is configured with stands in while the venue has named none.
+  """
+  @spec list_accounts(binary()) :: {:ok, [binary()]} | {:error, term()}
+  def list_accounts(connection_id) do
+    with_portfolio(connection_id, fn name ->
+      {:ok, FixAlchemy.Portfolio.list_accounts(connection_id, name)}
+    end)
+  end
+
+  @doc "The account the connection's orders and account reads use."
+  @spec get_active_account(binary()) :: {:ok, binary() | nil} | {:error, term()}
+  def get_active_account(connection_id) do
+    with_portfolio(connection_id, fn name ->
+      {:ok, FixAlchemy.Portfolio.get_account(connection_id, name)}
+    end)
+  end
+
+  @doc """
+  Select the account the connection's orders and account reads use.
+
+  `account` must be one of `list_accounts/1`; any other is rejected with
+  `{:error, :unknown_account}`. An order naming its own `:account` still goes to
+  that one.
+  """
+  @spec set_active_account(binary(), binary()) :: :ok | {:error, term()}
+  def set_active_account(connection_id, account) do
+    with_portfolio(connection_id, fn name ->
+      FixAlchemy.Portfolio.set_active_account(connection_id, name, account)
+    end)
+  end
+
+  defp with_portfolio(connection_id, fun) do
+    with_session(connection_id, :trading, fn name ->
+      case Registry.lookup(
+             FixAlchemy.Registry,
+             FixAlchemy.Portfolio.registry_key(connection_id, name)
+           ) do
+        [{pid, _}] when is_pid(pid) -> fun.(name)
+        [] -> {:error, {:session_not_ready, name}}
+      end
+    end)
+  end
+
   def cancel_order(impl, connection_id, order_id) do
     trading = impl.trading_module()
 
@@ -658,6 +706,14 @@ defmodule FixAlchemy.Backend do
         description: "FIX TargetCompID (56)"
       },
       %{
+        name: :sender_sub_id,
+        type: :string,
+        group: :identity,
+        label: "Sender Sub ID",
+        required: false,
+        description: "FIX SenderSubID (50), sent on every message when set"
+      },
+      %{
         name: :target_sub_id,
         type: :string,
         group: :identity,
@@ -678,10 +734,10 @@ defmodule FixAlchemy.Backend do
         name: :account,
         type: :string,
         group: :identity,
-        label: "Account (tag 1)",
+        label: "Default Account (tag 1)",
         required: false,
         description:
-          "The account this session trades, sent as Account (1) on every order. Leave empty when the venue reports it — orders wait until it is known either way."
+          "The account to trade while the venue reports none. A venue that reports its accounts supplies the list to choose from, and this is ignored. Orders wait until an account is known either way."
       },
       %{
         name: :fix_version,
@@ -822,7 +878,13 @@ defmodule FixAlchemy.Backend do
       def unsubscribe_market_data(connection_id, symbols),
         do: FixAlchemy.Backend.unsubscribe_market_data(__MODULE__, connection_id, symbols)
 
-      def set_active_account(_connection_id, _account), do: :ok
+      def list_accounts(connection_id), do: FixAlchemy.Backend.list_accounts(connection_id)
+
+      def get_active_account(connection_id),
+        do: FixAlchemy.Backend.get_active_account(connection_id)
+
+      def set_active_account(connection_id, account),
+        do: FixAlchemy.Backend.set_active_account(connection_id, account)
 
       def send_order(connection_id, order_params),
         do: FixAlchemy.Backend.send_order(__MODULE__, connection_id, order_params)

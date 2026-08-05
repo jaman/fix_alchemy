@@ -10,7 +10,22 @@ defmodule FixAlchemy.Portfolio do
 
   The defaults implement plain-FIX portfolio tracking: working orders from
   ExecutionReports, net-per-symbol positions from fills and PositionReports, and
-  an account summary derived from the configured/discovered account id.
+  an account summary derived from the account in force.
+
+  ## Accounts
+
+  A session holds every account the venue names on the messages it sends, in the
+  order they were first seen. `list_accounts/2` returns them; `get_account/2`
+  returns the one in force — the account `set_active_account/3` selected, else
+  the first reported, else the `:account` given at start, which applies only
+  while the venue has reported none. `set_active_account/3` accepts an account
+  drawn from `list_accounts/2` and rejects any other with
+  `{:error, :unknown_account}`.
+
+  An adapter records an account the base does not see with `observe_account/2`,
+  and files a CollateralReport under the account it belongs to with
+  `put_collateral/3`; `collateral/1` reads back the report for the account in
+  force.
 
   A broker adapter overrides the callbacks with `@impl FixAlchemy.Portfolio` to
   add proprietary identity (e.g. a position id tag), collateral handling, or
@@ -75,9 +90,30 @@ defmodule FixAlchemy.Portfolio do
 
   @closed_order_statuses ["2", "4", "7", "8", "C"]
 
+  @doc "The account this session's orders and account reads use."
   @spec get_account(binary(), FixAlchemy.SessionConfig.name()) :: binary() | nil
   def get_account(connection_id, session_name),
     do: GenServer.call(via(connection_id, session_name), :get_account)
+
+  @doc """
+  The accounts this session holds, in the order the venue first named them.
+
+  Falls back to the `:account` the session was started with while the venue has
+  named none, and is empty when neither is known.
+  """
+  @spec list_accounts(binary(), FixAlchemy.SessionConfig.name()) :: [binary()]
+  def list_accounts(connection_id, session_name),
+    do: GenServer.call(via(connection_id, session_name), :list_accounts)
+
+  @doc """
+  Select the account this session's orders and account reads use.
+
+  `account` must be one of `list_accounts/2`.
+  """
+  @spec set_active_account(binary(), FixAlchemy.SessionConfig.name(), binary()) ::
+          :ok | {:error, :unknown_account}
+  def set_active_account(connection_id, session_name, account),
+    do: GenServer.call(via(connection_id, session_name), {:set_active_account, account})
 
   @spec get_positions(binary(), FixAlchemy.SessionConfig.name()) :: map()
   def get_positions(connection_id, session_name),
@@ -119,6 +155,65 @@ defmodule FixAlchemy.Portfolio do
   @spec get_extra(binary(), FixAlchemy.SessionConfig.name(), term()) :: term()
   def get_extra(connection_id, session_name, key),
     do: GenServer.call(via(connection_id, session_name), {:get_extra, key})
+
+  @doc """
+  The accounts `state` holds, in the order they were first seen.
+
+  The account `state` was started with stands in while the venue has named none.
+  """
+  @spec accounts(term()) :: [binary()]
+  def accounts(%{accounts: []} = state), do: List.wrap(present(state.default_account))
+  def accounts(state), do: state.accounts
+
+  @doc "The account `state`'s orders and account reads use."
+  @spec active_account(term()) :: binary() | nil
+  def active_account(state), do: state.active_account || List.first(accounts(state))
+
+  @doc """
+  Record `account` as one the venue has named.
+
+  Blank and already-known accounts leave `state` as it is.
+  """
+  @spec observe_account(term(), binary() | nil) :: term()
+  def observe_account(state, account) do
+    case present(account) do
+      nil -> state
+      known -> %{state | accounts: append_new(state.accounts, known)}
+    end
+  end
+
+  defp append_new(accounts, account) do
+    if account in accounts, do: accounts, else: accounts ++ [account]
+  end
+
+  @doc """
+  File a CollateralReport under the account it reports on.
+
+  A report naming no account is filed as the session's own, read back when the
+  account in force has no report of its own.
+  """
+  @spec put_collateral(term(), binary() | nil, map()) :: term()
+  def put_collateral(state, account, report) do
+    state = observe_account(state, account)
+    %{state | collaterals: Map.put(state.collaterals, present(account), report)}
+  end
+
+  @doc "The CollateralReport for the account in force."
+  @spec collateral(term()) :: map() | nil
+  def collateral(state) do
+    Map.get(state.collaterals, active_account(state)) || Map.get(state.collaterals, nil)
+  end
+
+  @doc false
+  def observe_reported_account(state, raw_msg) do
+    case List.keyfind(Parser.split_fields(raw_msg), "1", 0) do
+      {"1", account} -> observe_account(state, account)
+      nil -> state
+    end
+  end
+
+  defp present(value) when is_binary(value) and value != "", do: value
+  defp present(_value), do: nil
 
   @doc false
   def registry_key(connection_id, session_name), do: {connection_id, session_name, :portfolio}
@@ -298,19 +393,23 @@ defmodule FixAlchemy.Portfolio do
   end
 
   @doc false
-  def standard_account_summary(%{account: account}) when is_binary(account) and account != "" do
-    %{
-      account_id: account,
-      balance: 0.0,
-      equity: 0.0,
-      margin_used: 0.0,
-      margin_available: 0.0,
-      currency: nil,
-      unrealized_pnl: 0.0
-    }
-  end
+  def standard_account_summary(state) do
+    case active_account(state) do
+      nil ->
+        nil
 
-  def standard_account_summary(_state), do: nil
+      account ->
+        %{
+          account_id: account,
+          balance: 0.0,
+          equity: 0.0,
+          margin_used: 0.0,
+          margin_available: 0.0,
+          currency: nil,
+          unrealized_pnl: 0.0
+        }
+    end
+  end
 
   @doc false
   def broadcast_diffs(old, new, order_summaries, old_summary, new_summary) do
@@ -320,11 +419,16 @@ defmodule FixAlchemy.Portfolio do
     if new.orders != old.orders,
       do: broadcast(new, "orders:", {:orders_update, order_summaries})
 
+    if account_choice(old) != account_choice(new),
+      do: broadcast(new, "account:", {:account_update, accounts(new), active_account(new)})
+
     if new_summary != old_summary,
       do: broadcast(new, "account:", {:account_update, new_summary})
 
     :ok
   end
+
+  defp account_choice(state), do: {accounts(state), active_account(state)}
 
   @doc """
   Publish `message` on `topic_prefix <> connection_id`.
@@ -356,8 +460,10 @@ defmodule FixAlchemy.Portfolio do
         :spec_name,
         :process_name,
         :pubsub_module,
-        :account,
-        :collateral,
+        :default_account,
+        :active_account,
+        accounts: [],
+        collaterals: %{},
         positions: %{},
         orders: %{},
         extra: %{}
@@ -396,7 +502,7 @@ defmodule FixAlchemy.Portfolio do
           spec_name: spec_name,
           process_name: Keyword.get(opts, :process_name, ""),
           pubsub_module: Keyword.get(opts, :pubsub_module),
-          account: Keyword.get(opts, :account)
+          default_account: Keyword.get(opts, :account)
         }
 
         {:ok, state}
@@ -404,23 +510,25 @@ defmodule FixAlchemy.Portfolio do
 
       @impl GenServer
       def handle_info({:fix, type, raw, meta}, state) do
-        new_state = handle_message(type, raw, meta, state)
-
-        FixAlchemy.Portfolio.broadcast_diffs(
-          state,
-          new_state,
-          summarize_orders(new_state.orders),
-          build_account_summary(state),
-          build_account_summary(new_state)
-        )
-
-        {:noreply, new_state}
+        {:noreply, broadcast_change(state, handle_message(type, raw, meta, state))}
       end
 
       def handle_info(_info, state), do: {:noreply, state}
 
       @impl GenServer
-      def handle_call(:get_account, _from, state), do: {:reply, state.account, state}
+      def handle_call(:get_account, _from, state),
+        do: {:reply, FixAlchemy.Portfolio.active_account(state), state}
+
+      def handle_call(:list_accounts, _from, state),
+        do: {:reply, FixAlchemy.Portfolio.accounts(state), state}
+
+      def handle_call({:set_active_account, account}, _from, state) do
+        if account in FixAlchemy.Portfolio.accounts(state) do
+          {:reply, :ok, broadcast_change(state, %{state | active_account: account})}
+        else
+          {:reply, {:error, :unknown_account}, state}
+        end
+      end
 
       def handle_call(:get_positions, _from, state), do: {:reply, state.positions, state}
 
@@ -448,7 +556,8 @@ defmodule FixAlchemy.Portfolio do
         {:reply, order, state}
       end
 
-      def handle_call(:get_collateral, _from, state), do: {:reply, state.collateral, state}
+      def handle_call(:get_collateral, _from, state),
+        do: {:reply, FixAlchemy.Portfolio.collateral(state), state}
 
       def handle_call(:get_account_summary, _from, state),
         do: {:reply, build_account_summary(state), state}
@@ -473,6 +582,8 @@ defmodule FixAlchemy.Portfolio do
         orders = FixAlchemy.Portfolio.update_orders(state.orders, order_id, order, msg)
         positions = apply_execution_report(state.positions, msg, order, order_id, state)
 
+        state = FixAlchemy.Portfolio.observe_account(state, Map.get(msg, :account))
+
         %{state | orders: orders, positions: positions}
       end
 
@@ -489,6 +600,8 @@ defmodule FixAlchemy.Portfolio do
       end
 
       def handle_message("AP", raw_msg, _meta, state) do
+        state = FixAlchemy.Portfolio.observe_reported_account(state, raw_msg)
+
         %{state | positions: apply_position_report(state.positions, raw_msg, state)}
       end
 
@@ -530,6 +643,18 @@ defmodule FixAlchemy.Portfolio do
       @impl FixAlchemy.Portfolio
       def build_account_summary(state),
         do: FixAlchemy.Portfolio.standard_account_summary(state)
+
+      defp broadcast_change(old, new) do
+        FixAlchemy.Portfolio.broadcast_diffs(
+          old,
+          new,
+          summarize_orders(new.orders),
+          build_account_summary(old),
+          build_account_summary(new)
+        )
+
+        new
+      end
 
       defoverridable FixAlchemy.Portfolio
     end

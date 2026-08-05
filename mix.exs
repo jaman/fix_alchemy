@@ -40,9 +40,10 @@ defmodule FixAlchemy.MixProject do
 
   defp description do
     """
-    A FIX protocol engine for Elixir. Generates a message dictionary from your
-    venue's FIX XML, frames the byte stream, runs the session protocol, and
-    routes messages to your processes by type.
+    A FIX protocol engine for Elixir — Financial Information Exchange for trading
+    venues and brokers. Speaks any FIX version, building its dictionary from any
+    QuickFIX-format spec XML. Runs initiator or acceptor sessions, routing market
+    data, orders and execution reports, decoding only what you use.
     """
   end
 

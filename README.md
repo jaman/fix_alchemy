@@ -1,11 +1,14 @@
 # FixAlchemy
 
-A FIX engine for Elixir that decodes only what your handlers read.
+A FIX protocol engine for Elixir — Financial Information Exchange for trading
+venues and brokers. Speaks any FIX version, generating its message dictionary
+from any QuickFIX-format spec XML. Runs the session protocol as initiator or
+acceptor, and routes market data, order entry and execution reports to your
+processes by message type, decoding only the messages actively used.
 
-FixAlchemy frames the stream, runs the session layer, and routes each
-application message to your code by MsgType. A message you subscribe to is
-decoded at its subscriber, over the fields that subscriber reads. A type nobody
-subscribes to is framed, routed, and dropped undecoded.
+A message you subscribe to is decoded at its subscriber, over the fields that
+subscriber reads. A type nobody subscribes to is framed, routed, and dropped
+undecoded.
 
 ## Features
 
@@ -230,27 +233,36 @@ defmodule MyBroker.Portfolio do
   @impl FixAlchemy.Portfolio
   def handle_message("BA", raw, _meta, state) do
     report = Base.decode(raw, state)
-    %{state | account: report[:account] || state.account, collateral: Map.delete(report, :raw)}
+    Base.put_collateral(state, report[:account], Map.delete(report, :raw))
   end
 
   def handle_message(type, raw, meta, state), do: super(type, raw, meta, state)
 
   @impl FixAlchemy.Portfolio
-  def build_account_summary(%{collateral: collateral}) when is_map(collateral) do
-    %{
-      account_id: collateral[:account] || "N/A",
-      balance: Base.parse_float(collateral[:end_cash]),
-      equity: Base.parse_float(collateral[:total_net_value]),
-      margin_used: 0.0,
-      margin_available: Base.parse_float(collateral[:margin_excess]),
-      currency: collateral[:currency],
-      unrealized_pnl: 0.0
-    }
-  end
+  def build_account_summary(state) do
+    case Base.collateral(state) do
+      collateral when is_map(collateral) ->
+        %{
+          account_id: collateral[:account] || "N/A",
+          balance: Base.parse_float(collateral[:end_cash]),
+          equity: Base.parse_float(collateral[:total_net_value]),
+          margin_used: 0.0,
+          margin_available: Base.parse_float(collateral[:margin_excess]),
+          currency: collateral[:currency],
+          unrealized_pnl: 0.0
+        }
 
-  def build_account_summary(state), do: super(state)
+      _none ->
+        super(state)
+    end
+  end
 end
 ```
+
+`put_collateral/3` files each report under the account it reports on, and
+`collateral/1` reads back the one for the account in force, so a login holding
+several accounts summarizes whichever is selected. The accounts it files are
+what `list_accounts/2` offers and `set_active_account/3` chooses between.
 
 The base supplies everything else: the GenServer and its registered name, bus
 subscription, spec-driven decode, the `get_positions`/`get_orders`/

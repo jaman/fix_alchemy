@@ -410,10 +410,34 @@ defmodule FixAlchemy.Trading do
     MarketData.request_historical_candles(connection_id, session_name, symbol, opts)
   end
 
+  @doc "The account this session's orders and account reads use."
   @spec get_account(GenServer.server()) :: binary() | nil
   def get_account(conn) do
     {connection_id, session_name} = session_key(conn)
     Portfolio.get_account(connection_id, session_name)
+  end
+
+  @doc """
+  The accounts this session holds, in the order the venue first named them.
+
+  Any of them may be passed as `set_active_account/2`'s account, or as an
+  order's `:account` option.
+  """
+  @spec list_accounts(GenServer.server()) :: [binary()]
+  def list_accounts(conn) do
+    {connection_id, session_name} = session_key(conn)
+    Portfolio.list_accounts(connection_id, session_name)
+  end
+
+  @doc """
+  Select the account this session's orders and account reads use.
+
+  `account` must be one of `list_accounts/1`.
+  """
+  @spec set_active_account(GenServer.server(), binary()) :: :ok | {:error, :unknown_account}
+  def set_active_account(conn, account) do
+    {connection_id, session_name} = session_key(conn)
+    Portfolio.set_active_account(connection_id, session_name, account)
   end
 
   @spec get_positions(GenServer.server()) :: map()
@@ -505,7 +529,18 @@ defmodule FixAlchemy.Trading do
 
   defp session_key(conn), do: Client.session_key(conn)
 
-  @doc false
+  @doc """
+  Run `fun` with the account an order is to be sent for.
+
+  The account is `opts[:account]` when the caller names one, else the account
+  selected with `set_active_account/2`, else the first the venue named, else the
+  `:account` the session was started with. Returns
+  `{:error, :account_unknown}` when none of those is known, which is how order
+  entry is gated on account discovery.
+  """
+  @spec with_account(GenServer.server(), keyword(), (binary() -> result)) ::
+          result | {:error, :account_unknown}
+        when result: term()
   def with_account(conn, opts, fun) do
     case opts[:account] || get_account(conn) do
       account when is_binary(account) and account != "" -> fun.(account)

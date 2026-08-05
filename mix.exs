@@ -16,7 +16,7 @@ defmodule FixAlchemy.MixProject do
       package: package(),
       docs: docs(),
       name: "FIXAlchemy",
-      source_url: @source_url, 
+      source_url: @source_url,
       plumb: [readme: :exact]
     ]
   end

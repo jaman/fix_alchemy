@@ -43,7 +43,7 @@ undecoded.
 ```elixir
 def deps do
   [
-    {:fix_alchemy, "~> 0.2"}
+    {:fix_alchemy, "~> 0.3"}
   ]
 end
 ```

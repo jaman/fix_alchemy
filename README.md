@@ -40,7 +40,7 @@ subscribes to is framed, routed, and dropped undecoded.
 ```elixir
 def deps do
   [
-    {:fix_alchemy, github: "your-org/fix_alchemy"}
+    {:fix_alchemy, "~> 0.1"}
   ]
 end
 ```

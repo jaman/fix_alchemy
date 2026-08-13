@@ -115,10 +115,15 @@ defmodule FixAlchemy.Client do
   Stop a FIX session, including its subscriber processes.
 
   Sends a Logout (35=5) before closing when the session is logged in.
+
+  Given a connection id, the session serving `:trading` is the one stopped.
   """
   @spec stop(GenServer.server() | binary()) :: :ok
   def stop(connection_id) when is_binary(connection_id) do
-    FixAlchemy.SessionSupervisor.stop(connection_id, :trading)
+    case FixAlchemy.SessionDirectory.resolve(connection_id, :trading) do
+      {:ok, session_name} -> FixAlchemy.SessionSupervisor.stop(connection_id, session_name)
+      :error -> :ok
+    end
   end
 
   def stop(pid) when is_pid(pid) do

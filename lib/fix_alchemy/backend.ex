@@ -527,8 +527,12 @@ defmodule FixAlchemy.Backend do
     do: for({session, {:error, reason}} <- results, do: {session.name, reason})
 
   defp started_connection(impl, connection_id, config, [{_session, first_pid} | _rest] = started) do
-    if Enum.any?(started, fn {session, _pid} -> SessionConfig.serves?(session, :trading) end) do
-      impl.start_extras(connection_id, config)
+    case Enum.find(started, fn {session, _pid} -> SessionConfig.serves?(session, :trading) end) do
+      {session, _pid} ->
+        impl.start_extras(connection_id, Keyword.put(config, :session_name, session.name))
+
+      nil ->
+        :ok
     end
 
     {:ok, first_pid}

@@ -518,14 +518,32 @@ defmodule FixAlchemy.Portfolio do
   @doc false
   def on_positions_ack(raw_msg, state) do
     msg = decode(raw_msg, state)
+    fields = raw_msg |> Parser.split_fields() |> Map.new()
 
     Logger.debug(
-      "RequestForPositionsAck received: #{Map.get(msg, :tot_num_reports, "0")} positions, " <>
+      "RequestForPositionsAck received: #{Map.get(fields, "727", "unstated")} positions, " <>
         "text='#{Map.get(msg, :text)}'",
       source: state.process_name
     )
 
-    state
+    flatten_if_empty(fields, state)
+  end
+
+  defp flatten_if_empty(fields, state) do
+    if answers_nothing_open?(fields) and state.positions != %{} do
+      Logger.info(
+        "Broker reports no open positions; dropping #{map_size(state.positions)} held locally",
+        source: state.process_name
+      )
+
+      %{state | positions: %{}}
+    else
+      state
+    end
+  end
+
+  defp answers_nothing_open?(fields) do
+    Map.get(fields, "728", "0") == "0" and Map.get(fields, "727") == "0"
   end
 
   @doc false

@@ -49,7 +49,6 @@ defmodule FixAlchemy.Engine do
   alias FixAlchemy.Engine.Session
   alias FixAlchemy.Engine.Validation
   alias FixAlchemy.MessageLog
-  alias FixAlchemy.MessageStore
   alias FixAlchemy.Parser
   alias FixAlchemy.Sequence
   alias FixAlchemy.Transport
@@ -107,11 +106,16 @@ defmodule FixAlchemy.Engine do
   """
   @spec new(keyword()) :: t()
   def new(opts) do
-    message_store = Keyword.get(opts, :message_store, MessageStore.Memory)
+    config = Session.new(opts)
+
+    store_opts =
+      opts
+      |> Keyword.get(:message_store_opts, [])
+      |> Keyword.put(:session_key, session_key(config))
 
     %__MODULE__{
-      config: Session.new(opts),
-      store: message_store.new(Keyword.get(opts, :message_store_opts, [])),
+      config: config,
+      store: config.message_store.new(store_opts),
       session_store: Keyword.get(opts, :session_store),
       dispatch: Dispatch.new(Keyword.get(opts, :routing_keys, %{})),
       sequence: Sequence.new(),
@@ -142,6 +146,26 @@ defmodule FixAlchemy.Engine do
         milestones: MapSet.new()
     }
   end
+
+  @doc """
+  The identity a session's storage is keyed by: BeginString, SenderCompID,
+  TargetCompID.
+  """
+  @spec session_key(FixAlchemy.Engine.Session.t()) :: {binary(), binary(), binary()}
+  def session_key(%Session{} = config) do
+    {config.fix_version, config.sender_comp_id, config.target_comp_id}
+  end
+
+  @doc """
+  The NextExpectedMsgSeqNum (789) field for a Logon, or `[]` when the session
+  does not use it.
+
+  Both roles include it in their Logon when `:next_expected_msg_seq_num` is set.
+  """
+  @spec next_expected_field(t()) :: [{789, pos_integer()}]
+  def next_expected_field(%__MODULE__{config: %{next_expected_msg_seq_num: false}}), do: []
+
+  def next_expected_field(engine), do: [{789, Sequence.expected_inbound(engine.sequence)}]
 
   @doc "Forget the socket, leaving sequence numbers and subscriptions intact."
   @spec detach(t()) :: t()
@@ -426,7 +450,7 @@ defmodule FixAlchemy.Engine do
   def resume(%__MODULE__{session_store: nil} = engine), do: engine
 
   def resume(engine) do
-    key = {engine.config.fix_version, engine.config.sender_comp_id, engine.config.target_comp_id}
+    key = session_key(engine.config)
 
     case engine.session_store.open(key, engine.config.session_store_opts) do
       {:ok, handle} ->
@@ -649,7 +673,8 @@ defmodule FixAlchemy.Engine do
   end
 
   defp session_layer(engine, "A", raw, actions) do
-    {mark_logged_in(engine), [{:logon, raw} | actions]}
+    {engine, resend_actions} = apply_next_expected(mark_logged_in(engine), raw)
+    {engine, resend_actions ++ [{:logon, raw} | actions]}
   end
 
   defp session_layer(engine, "5", raw, actions) do
@@ -713,6 +738,44 @@ defmodule FixAlchemy.Engine do
   end
 
   defp session_layer(engine, _msg_type, _raw, actions), do: {engine, actions}
+
+  defp apply_next_expected(
+         %__MODULE__{config: %{next_expected_msg_seq_num: false}} = engine,
+         _raw
+       ),
+       do: {engine, []}
+
+  defp apply_next_expected(engine, raw) do
+    case int_value(Parser.split_fields(raw), "789") do
+      nil -> {engine, []}
+      expected -> reconcile_next_expected(engine, expected)
+    end
+  end
+
+  defp reconcile_next_expected(engine, expected) do
+    next_outbound = Sequence.peek_outbound(engine.sequence)
+
+    cond do
+      expected == next_outbound ->
+        {engine, []}
+
+      expected < next_outbound ->
+        Logger.info(
+          "Counterparty expects #{expected}; resending #{expected}-#{next_outbound - 1}",
+          source: engine.config.process_name
+        )
+
+        {replay_range(engine, expected, next_outbound - 1), []}
+
+      true ->
+        text =
+          "NextExpectedMsgSeqNum #{expected} is beyond the #{next_outbound - 1} messages sent"
+
+        Logger.error(text, source: engine.config.process_name)
+
+        {send_message(engine, "5", [{58, text}]), [{:disconnect, {:protocol_error, text}}]}
+    end
+  end
 
   defp dispatch(engine, msg_type, raw) do
     if Dispatch.subscribed?(engine.dispatch, msg_type) do

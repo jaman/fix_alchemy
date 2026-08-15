@@ -367,6 +367,7 @@ implement the `FixAlchemy.PubSub` behaviour and point the engine at it with
 | `:tls` | `false` | Connect over TLS (verified against the OS trust store) |
 | `:validate_checksum` | `false` | Drop inbound messages failing CheckSum(10) |
 | `:sequence_recovery` | `false` | Inbound/outbound sequence recovery (see below) |
+| `:next_expected_msg_seq_num` | `false` | Send and honour NextExpectedMsgSeqNum(789) in Logon |
 
 ## Connections of several sessions
 
@@ -459,6 +460,7 @@ from the Logon rather than its own configuration.
 | `:authenticate` | — | Function replacing per-session credential checking |
 | `:validate_inbound` | `false` | Check every inbound message and Reject a bad one |
 | `:sequence_recovery` | `false` | As for a client |
+| `:next_expected_msg_seq_num` | `false` | Send and honour NextExpectedMsgSeqNum(789) in Logon |
 | `:session_store` | — | Sequence numbers that outlive the connection (see below) |
 
 Anything a matched session declares overrides the server-wide value, so one
@@ -508,8 +510,25 @@ FixAlchemy then tracks inbound MsgSeqNum and sends a ResendRequest on a gap,
 holding later messages until it is filled so handlers see them in order. It
 answers inbound ResendRequests by replaying stored messages with PossDupFlag,
 gap-filling admin messages, and honours SequenceReset in both modes. Sent
-messages are retained in a `FixAlchemy.MessageStore` — in-memory by default,
-swap in a module for durable storage.
+messages are retained in a `FixAlchemy.MessageStore`. The default is in-memory
+and dies with the session; `FixAlchemy.MessageStore.Dets` writes one file per
+session so a resumed session can replay the original messages rather than
+gap-filling them:
+
+```elixir
+message_store: FixAlchemy.MessageStore.Dets,
+message_store_opts: [dir: "/var/lib/my_app/fix"]
+```
+
+### Recovering through Logon
+
+Set `next_expected_msg_seq_num: true` and each side carries
+NextExpectedMsgSeqNum(789) in its Logon, stating the number it expects next. A
+counterparty that reports a number behind what this session has sent is resent
+the difference immediately, without waiting for a ResendRequest. One reporting a
+number beyond what was ever sent is answered with a Logout, since the session
+cannot be reconciled. Both roles support it; leave it off for a venue that does
+not.
 
 ### Numbering that outlives a connection
 

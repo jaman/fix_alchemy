@@ -85,6 +85,16 @@ defmodule FixAlchemy.Portfolio do
   @doc "Build the backend-neutral account summary from current state."
   @callback build_account_summary(state :: term()) :: map() | nil
 
+  @doc """
+  Realized P&L for a position that has just closed.
+
+  `closed` is the position as it stood before the message that closed it;
+  `msg` is that decoded message. The default answers from the prices the
+  session saw. A venue that states the figure itself overrides this and
+  returns what it stated.
+  """
+  @callback realized_pnl(closed :: map(), msg :: map(), state :: term()) :: float()
+
   @doc "Normalize the tracked orders map for broadcast."
   @callback summarize_orders(orders :: map()) :: [map()]
 
@@ -399,6 +409,8 @@ defmodule FixAlchemy.Portfolio do
         nil
 
       account ->
+        realized = Map.get(state, :realized_pnl, 0.0)
+
         %{
           account_id: account,
           balance: 0.0,
@@ -406,9 +418,59 @@ defmodule FixAlchemy.Portfolio do
           margin_used: 0.0,
           margin_available: 0.0,
           currency: nil,
-          unrealized_pnl: 0.0
+          unrealized_pnl: 0.0,
+          realized_pnl: realized,
+          total_pnl: realized
         }
     end
+  end
+
+  @doc """
+  Realized P&L for `closed`, read from the prices the session saw.
+
+  The close price is `msg`'s last fill price, else its average price. Answers
+  `0.0` when either side of the comparison is missing, so a venue that states
+  neither costs nothing rather than inventing a figure.
+  """
+  @spec standard_realized_pnl(map(), map()) :: float()
+  def standard_realized_pnl(closed, msg) do
+    entry = position_float(Map.get(closed, :avg_price))
+    exit_price = position_float(Map.get(msg, :last_px) || Map.get(msg, :avg_px))
+    quantity = position_float(Map.get(closed, :size))
+
+    realized(entry, exit_price, quantity, Map.get(closed, :side))
+  end
+
+  defp realized(entry, exit_price, quantity, side)
+       when is_float(entry) and is_float(exit_price) and is_float(quantity) do
+    (exit_price - entry) * quantity * direction(side)
+  end
+
+  defp realized(_entry, _exit_price, _quantity, _side), do: 0.0
+
+  defp direction(:sell), do: -1.0
+  defp direction(_buy), do: 1.0
+
+  defp position_float(value) when is_float(value), do: value
+  defp position_float(value) when is_integer(value), do: value * 1.0
+
+  defp position_float(value) when is_binary(value) do
+    case Float.parse(value) do
+      {parsed, _rest} -> parsed
+      :error -> nil
+    end
+  end
+
+  defp position_float(_value), do: nil
+
+  @doc """
+  The positions in `before` that `remaining` no longer holds.
+
+  A position that only changed size is still held and is not returned.
+  """
+  @spec closed_out(map(), map()) :: [map()]
+  def closed_out(before, remaining) do
+    for {id, position} <- before, not Map.has_key?(remaining, id), do: position
   end
 
   @doc false
@@ -493,13 +555,24 @@ defmodule FixAlchemy.Portfolio do
     positions = module.apply_execution_report(state.positions, msg, order, order_id, state)
     state = observe_account(state, Map.get(msg, :account))
 
-    %{state | orders: orders, positions: positions}
+    %{accrue_realized(module, state, positions, msg) | orders: orders}
   end
 
   @doc false
   def on_position_report(module, raw_msg, state) do
     state = observe_reported_account(state, raw_msg)
-    %{state | positions: module.apply_position_report(state.positions, raw_msg, state)}
+    positions = module.apply_position_report(state.positions, raw_msg, state)
+
+    accrue_realized(module, state, positions, decode(raw_msg, state))
+  end
+
+  defp accrue_realized(module, state, positions, msg) do
+    realized =
+      state.positions
+      |> closed_out(positions)
+      |> Enum.reduce(0.0, fn closed, sum -> sum + module.realized_pnl(closed, msg, state) end)
+
+    %{state | positions: positions, realized_pnl: state.realized_pnl + realized}
   end
 
   @doc false
@@ -592,7 +665,8 @@ defmodule FixAlchemy.Portfolio do
         collaterals: %{},
         positions: %{},
         orders: %{},
-        extra: %{}
+        extra: %{},
+        realized_pnl: 0.0
       ]
 
       @type t :: %__MODULE__{}
@@ -687,6 +761,9 @@ defmodule FixAlchemy.Portfolio do
 
       @impl FixAlchemy.Portfolio
       def build_account_summary(state), do: Base.standard_account_summary(state)
+
+      @impl FixAlchemy.Portfolio
+      def realized_pnl(closed, msg, _state), do: Base.standard_realized_pnl(closed, msg)
 
       defoverridable FixAlchemy.Portfolio
     end

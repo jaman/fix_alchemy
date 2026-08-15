@@ -551,6 +551,165 @@ defmodule FixAlchemy.ServerTest do
     end
   end
 
+  describe "stopping the server" do
+    test "stop/1 ends the listener and its sessions", %{opts: opts, server_id: server_id} do
+      port = start_server(opts)
+      socket = connect(port)
+      :ok = :gen_tcp.send(socket, logon())
+      assert [_reply] = received(socket)
+      assert [session] = Server.session_pids(server_id)
+
+      reference = Process.monitor(session)
+      :ok = Server.stop(server_id)
+
+      assert_receive {:DOWN, ^reference, :process, _pid, _reason}, 2000
+      assert {:error, :econnrefused} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary], 500)
+    end
+
+    test "stop/1 on a server that was never started is a no-op" do
+      assert Server.stop("never_started_#{System.unique_integer([:positive])}") == :ok
+    end
+  end
+
+  describe "sequence recovery on the acceptor" do
+    setup %{opts: opts} do
+      opts = Keyword.put(opts, :sequence_recovery, true)
+      port = start_server(opts)
+      socket = connect(port)
+      :ok = :gen_tcp.send(socket, logon())
+      assert [_reply] = received(socket)
+
+      {:ok, socket: socket}
+    end
+
+    test "asks for a resend when a message arrives ahead of the expected number", %{
+      socket: socket
+    } do
+      :ok = :gen_tcp.send(socket, build("0", [{"34", "6"}]))
+
+      assert [request] = received(socket)
+      assert tag(request, "35") == "2"
+      assert tag(request, "7") == "2"
+      assert tag(request, "16") == "5"
+    end
+
+    test "holds messages behind a gap until it is filled", %{socket: socket, server_id: server_id} do
+      [session] = Server.session_pids(server_id)
+      :ok = Session.subscribe(session, self(), "W")
+
+      :ok = :gen_tcp.send(socket, build("W", [{"34", "4"}, {"55", "LATE"}]))
+      refute_receive {:fix, "W", _raw, _meta}, 200
+
+      for {seq, symbol} <- [{2, "FIRST"}, {3, "SECOND"}] do
+        :ok = :gen_tcp.send(socket, build("W", [{"34", "#{seq}"}, {"55", symbol}]))
+      end
+
+      assert_receive {:fix, "W", first, _meta}, 1000
+      assert_receive {:fix, "W", second, _meta}, 1000
+      assert_receive {:fix, "W", third, _meta}, 1000
+
+      assert [tag(first, "55"), tag(second, "55"), tag(third, "55")] == [
+               "FIRST",
+               "SECOND",
+               "LATE"
+             ]
+    end
+
+    test "replays application messages when the initiator asks", %{
+      socket: socket,
+      server_id: server_id
+    } do
+      [session] = Server.session_pids(server_id)
+
+      :ok = Session.send_message(session, {"W", [{55, "EUR/USD"}]})
+      assert [_snapshot] = received(socket)
+
+      :ok = :gen_tcp.send(socket, build("2", [{"34", "2"}, {"7", "1"}, {"16", "0"}]))
+
+      assert [gap_fill, replayed] = received(socket)
+      assert tag(gap_fill, "35") == "4"
+      assert tag(gap_fill, "123") == "Y"
+      assert tag(replayed, "35") == "W"
+      assert tag(replayed, "43") == "Y"
+      assert tag(replayed, "55") == "EUR/USD"
+    end
+  end
+
+  describe "a handler that crashes" do
+    defmodule CrashingHandler do
+      @moduledoc false
+      use GenServer
+
+      def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+      @impl true
+      def init(opts) do
+        send(Keyword.fetch!(opts, :test_pid), {:handler_started, self()})
+        {:ok, opts}
+      end
+
+      @impl true
+      def handle_cast(:crash, _state), do: raise("handler failed")
+    end
+
+    test "takes its session down with it", %{opts: opts, server_id: server_id} do
+      opts =
+        opts
+        |> Keyword.put(:test_pid, self())
+        |> Keyword.put(:sessions, [
+          [
+            connection_id: "acme",
+            sender_comp_id: "ACCEPTOR",
+            target_comp_id: "INITIATOR",
+            handlers: [CrashingHandler]
+          ]
+        ])
+
+      port = start_server(opts)
+      socket = connect(port)
+      :ok = :gen_tcp.send(socket, logon())
+
+      assert_receive {:handler_started, handler}, 1000
+      assert [_reply] = received(socket)
+      assert [session] = Server.session_pids(server_id)
+
+      reference = Process.monitor(session)
+      GenServer.cast(handler, :crash)
+
+      assert_receive {:DOWN, ^reference, :process, _pid, _reason}, 2000
+      assert Server.session_pids(server_id) == []
+    end
+
+    test "the listener keeps accepting after a session dies that way", %{opts: opts} do
+      opts =
+        opts
+        |> Keyword.put(:test_pid, self())
+        |> Keyword.put(:sessions, [
+          [
+            connection_id: "acme",
+            sender_comp_id: "ACCEPTOR",
+            target_comp_id: "INITIATOR",
+            handlers: [CrashingHandler]
+          ]
+        ])
+
+      port = start_server(opts)
+      first = connect(port)
+      :ok = :gen_tcp.send(first, logon())
+      assert_receive {:handler_started, handler}, 1000
+      assert [_reply] = received(first)
+
+      GenServer.cast(handler, :crash)
+      Process.sleep(200)
+
+      second = connect(port)
+      :ok = :gen_tcp.send(second, logon())
+      assert_receive {:handler_started, _another}, 1000
+      assert [reply] = received(second)
+      assert tag(reply, "35") == "A"
+    end
+  end
+
   describe "the initiator and acceptor together" do
     test "FixAlchemy.Client logs into FixAlchemy.Server", %{opts: opts} do
       port = start_server(opts)

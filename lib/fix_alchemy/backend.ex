@@ -40,6 +40,21 @@ defmodule FixAlchemy.Backend do
   @doc "The order-entry/read module used for this backend."
   @callback trading_module() :: module()
 
+  @doc """
+  The connection's positions as of now, with the account they sit in.
+
+  Returns `%{positions: map(), account: map() | nil}`, and
+  `%{positions: %{}, account: nil}` when nothing is running for the connection.
+
+  The default answers from the session's portfolio, which prices nothing beyond
+  what the venue reported. A backend that tracks quotes overrides this to price
+  the positions at the moment of asking.
+  """
+  @callback position_snapshot(connection_id :: binary()) :: %{
+              positions: map(),
+              account: map() | nil
+            }
+
   @doc "Start any per-connection extras once a trading session is up."
   @callback start_extras(connection_id :: binary(), config :: keyword()) :: any()
 
@@ -326,6 +341,33 @@ defmodule FixAlchemy.Backend do
   def get_account_info(impl, connection_id) do
     trading = impl.trading_module()
     with_client(connection_id, fn pid -> {:ok, trading.get_account_summary(pid)} end)
+  end
+
+  @doc false
+  def position_snapshot(impl, connection_id) do
+    %{
+      positions: snapshot_positions(impl, connection_id),
+      account: snapshot_account(impl, connection_id)
+    }
+  end
+
+  defp snapshot_positions(impl, connection_id) do
+    case get_positions(impl, connection_id) do
+      {:ok, positions} when is_map(positions) -> positions
+      {:ok, positions} when is_list(positions) -> Map.new(positions, &{position_key(&1), &1})
+      _unavailable -> %{}
+    end
+  end
+
+  defp snapshot_account(impl, connection_id) do
+    case get_account_info(impl, connection_id) do
+      {:ok, account} -> account
+      _unavailable -> nil
+    end
+  end
+
+  defp position_key(position) do
+    Map.get(position, :position_id) || Map.get(position, :id) || Map.get(position, :symbol)
   end
 
   def get_positions(impl, connection_id) do
@@ -959,6 +1001,10 @@ defmodule FixAlchemy.Backend do
 
       def get_positions(connection_id),
         do: FixAlchemy.Backend.get_positions(__MODULE__, connection_id)
+
+      @impl FixAlchemy.Backend
+      def position_snapshot(connection_id),
+        do: FixAlchemy.Backend.position_snapshot(__MODULE__, connection_id)
 
       def request_collateral(connection_id),
         do: FixAlchemy.Backend.request_collateral(__MODULE__, connection_id)

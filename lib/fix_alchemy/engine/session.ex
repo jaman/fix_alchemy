@@ -25,6 +25,7 @@ defmodule FixAlchemy.Engine.Session do
     :sequence_recovery,
     :validate_checksum,
     :validate_inbound,
+    :next_expected_msg_seq_num,
     :session_store_opts
   ]
 
@@ -45,6 +46,7 @@ defmodule FixAlchemy.Engine.Session do
           sequence_recovery: boolean(),
           validate_checksum: boolean(),
           validate_inbound: boolean(),
+          next_expected_msg_seq_num: boolean(),
           session_store_opts: keyword()
         }
 
@@ -74,6 +76,7 @@ defmodule FixAlchemy.Engine.Session do
       sequence_recovery: Keyword.get(opts, :sequence_recovery, false),
       validate_checksum: Keyword.get(opts, :validate_checksum, false),
       validate_inbound: Keyword.get(opts, :validate_inbound, false),
+      next_expected_msg_seq_num: Keyword.get(opts, :next_expected_msg_seq_num, false),
       session_store_opts: Keyword.get(opts, :session_store_opts, [])
     }
   end

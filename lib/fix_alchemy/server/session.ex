@@ -279,11 +279,14 @@ defmodule FixAlchemy.Server.Session do
 
   defp reply_logon(engine, match) do
     engine
-    |> Engine.send_message("A", [
-      {98, 0},
-      {108, match.heartbeat_interval},
-      {141, if(match.reset_sequence?, do: "Y", else: "N")}
-    ])
+    |> Engine.send_message(
+      "A",
+      [
+        {98, 0},
+        {108, match.heartbeat_interval},
+        {141, if(match.reset_sequence?, do: "Y", else: "N")}
+      ] ++ Engine.next_expected_field(engine)
+    )
     |> Engine.mark_logged_in()
     |> Engine.reach_milestone(:ready)
     |> Engine.schedule_liveness()

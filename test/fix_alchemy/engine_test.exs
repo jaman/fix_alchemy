@@ -308,6 +308,73 @@ defmodule FixAlchemy.EngineTest do
     end
   end
 
+  describe "NextExpectedMsgSeqNum" do
+    setup %{engine: engine} do
+      {:ok, engine: %{engine | config: %{engine.config | next_expected_msg_seq_num: true}}}
+    end
+
+    test "is offered as the number this session expects next", %{engine: engine} do
+      assert Engine.next_expected_field(engine) == [{789, 1}]
+    end
+
+    test "is omitted when the session does not use it", %{engine: engine} do
+      plain = %{engine | config: %{engine.config | next_expected_msg_seq_num: false}}
+
+      assert Engine.next_expected_field(plain) == []
+    end
+
+    test "resends what the counterparty says it has not seen", %{engine: engine, peer: peer} do
+      engine = %{engine | config: %{engine.config | sequence_recovery: true}}
+
+      engine =
+        engine
+        |> Engine.send_message("W", [{55, "EUR/USD"}])
+        |> Engine.send_message("W", [{55, "GBP/USD"}])
+
+      assert [_first, _second] = sent(peer)
+
+      {_engine, actions} =
+        Engine.receive_data(engine, inbound("A", [{"98", "0"}, {"108", "30"}, {"789", "2"}]))
+
+      assert [{:logon, _raw}] = actions
+      assert [replayed] = sent(peer)
+      assert tag(replayed, "35") == "W"
+      assert tag(replayed, "34") == "2"
+      assert tag(replayed, "43") == "Y"
+    end
+
+    test "does nothing when the counterparty is level", %{engine: engine, peer: peer} do
+      engine = Engine.send_message(engine, "0", [])
+      assert [_heartbeat] = sent(peer)
+
+      {_engine, actions} =
+        Engine.receive_data(engine, inbound("A", [{"98", "0"}, {"108", "30"}, {"789", "2"}]))
+
+      assert [{:logon, _raw}] = actions
+      assert sent(peer) == []
+    end
+
+    test "ends the session when the counterparty expects more than was sent", %{
+      engine: engine,
+      peer: peer
+    } do
+      {_engine, actions} =
+        Engine.receive_data(engine, inbound("A", [{"98", "0"}, {"108", "30"}, {"789", "9"}]))
+
+      assert [{:logon, _raw}, {:disconnect, _reason}] = actions
+      assert [logout] = sent(peer)
+      assert tag(logout, "35") == "5"
+      assert tag(logout, "58") =~ "789" or tag(logout, "58") =~ "NextExpected"
+    end
+
+    test "a Logon without the tag is left alone", %{engine: engine, peer: peer} do
+      {_engine, actions} = Engine.receive_data(engine, inbound("A", [{"98", "0"}, {"108", "30"}]))
+
+      assert [{:logon, _raw}] = actions
+      assert sent(peer) == []
+    end
+  end
+
   describe "liveness" do
     test "sends a Heartbeat when nothing has gone out for the interval", %{
       engine: engine,

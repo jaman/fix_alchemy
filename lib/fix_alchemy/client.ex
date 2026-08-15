@@ -468,7 +468,7 @@ defmodule FixAlchemy.Client do
       {98, 0},
       {108, state.engine.config.heartbeat_interval},
       {141, state.reset_seq_number}
-    ] ++ default_appl_ver_id_field(state)
+    ] ++ default_appl_ver_id_field(state) ++ Engine.next_expected_field(state.engine)
   end
 
   defp default_appl_ver_id_field(state) do

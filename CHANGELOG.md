@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- `FixAlchemy.MessageStore.Dets` stores sent messages in a file per session, so
+  a session resuming its sequence numbers can replay the original messages
+  instead of gap-filling them.
+- NextExpectedMsgSeqNum(789) in Logon, for both roles, behind
+  `:next_expected_msg_seq_num`. A counterparty reporting a number behind what
+  this session sent is resent the difference without waiting for a
+  ResendRequest; one reporting a number beyond it is logged out.
+- `FixAlchemy.Engine.session_key/1` names the identity a session's storage is
+  keyed by, and the engine passes it to `FixAlchemy.MessageStore.new/1`.
+
 ## 0.1.0
 
 Initial release.

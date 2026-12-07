@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+- `FixAlchemy.PubSub` gains optional `subscribe/2` and `unsubscribe/2`
+  callbacks, with `FixAlchemy.PubSub.subscribe/2` and `unsubscribe/2` calling
+  the configured implementation. Backends built on the engine subscribe through
+  them, so a host that publishes through something other than `Phoenix.PubSub`
+  also receives the topics its backends listen on.
+  `FixAlchemy.PubSub.Phoenix` implements both.
+- `FixAlchemy.PubSub.Group` publishes and subscribes over `Group` process
+  groups; the server is the name of a running `Group` instance.
+
 ## Unreleased
 
 - `FixAlchemy.MessageStore.Dets` stores sent messages in a file per session, so
